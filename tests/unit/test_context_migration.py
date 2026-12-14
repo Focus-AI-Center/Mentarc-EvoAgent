@@ -20,6 +20,7 @@ from core.runtime.compaction_progress import compact_at_turn_start
 from core.runtime.execution import SDKRunSession
 from core.runtime.history import _history_to_sdk_input
 from core.runtime.tool_output import project_result, storage_tools
+from core.runtime.workers import WorkerJob, WorkerRegistry
 from core.skills import Skill
 from tests.unit.test_agent_coordination import ScriptedModel, final_message
 from tests.unit.test_history_compression import compressor, large_history, response
@@ -256,6 +257,116 @@ async def test_todo_snapshot_survives_repeated_folds_and_is_superseded_by_tail(t
     assert todo._history_tasks == json.loads(update)["tasks"]
     restore_todos([todo], final + [dict(result, content='{"tasks":[]}')])
     assert todo._history_tasks == []
+
+
+async def test_worker_call_logs_do_not_block_compaction_or_disappear_from_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "MODEL_CONTEXT_WINDOWS", {"probe": 64000})
+    ws = Workspace("alice", LocalFSBackend(tmp_path))
+    registry = WorkerRegistry(ws, "main")
+    for i in range(6):
+        job = WorkerJob(
+            f"task-{i}", "review", f"workers/t/{i}", state="completed", text=["result"], finished=True
+        )
+        job.tool_calls = [
+            {"tool": "fetch_url", "call_id": f"call_{i:02d}{j:022d}", "status": "completed"}
+            for j in range(24)
+        ]
+        await job.persist(ws)
+        registry.jobs[job.task_id] = job
+    payload = await registry.collect()
+    evidence = {"role": "assistant", "content": "fact " * 40000}
+    history = [user("collect"), evidence, *registry.reentry_messages(payload)]
+    comp = HistoryCompressor(async_client=SimpleNamespace(), min_messages_to_keep=0)
+    comp.configure_budget("probe", "", [])
+    comp.summarize_conversation_segment = AsyncMock(return_value="Verify the worker files.")
+    for _ in range(2):
+        assert comp.calculate_history_tokens(history) > comp.hard_limit_tokens
+        folded = await comp.compress_history(history)
+        comp.check_history_limit(folded)
+        assert "call_00" not in folded[0]["content"]
+        for receipt in payload["finished"]:
+            assert receipt["output_dir"] in folded[0]["content"]
+            assert receipt["task_id"] in folded[0]["content"]
+        ws.history_save("main", {"conversation": folded})
+        history = ws.history_load("main")["conversation"]
+        assert comp.delegation_receipts(history) == payload["finished"]
+        history.append(evidence)
+    assert comp.summarize_conversation_segment.await_count == 2
+
+
+@pytest.mark.parametrize("count,width,limit", [(110, 0, 24000), (12, 300, 2048), (15, 40, 2048)])
+async def test_spilled_artifact_refs_keep_newest_three_through_summary(
+    tmp_path, monkeypatch, count, width, limit
+):
+    monkeypatch.setattr(settings, "TOOL_RESULT_MAX_INLINE_BYTES", limit)
+    ws = Workspace("alice", LocalFSBackend(tmp_path))
+    urls = [f"https://example.test/{i}?sig=" + "x" * width for i in range(count)]
+    output = json.dumps({"files": urls, "evidence": "word " * 6000})
+    projected = await project_result(ws, "thread", output)
+    receipt = json.loads(projected)
+    assert len(projected.encode()) <= limit
+    assert receipt["artifact_refs"][-3:] == urls[-3:]
+    assert receipt["artifact_refs"] == urls[-len(receipt["artifact_refs"]) :]
+    assert len(receipt["artifact_refs"]) <= 100
+    assert ws.file_read(receipt["path"]) == output
+    selection = "<retained_refs>[]</retained_refs>" if len(receipt["artifact_refs"]) > 3 else ""
+    comp = compressor(AsyncMock(return_value=response("<summary>Done</summary>" + selection)))
+    history = [user("render"), {"role": "tool", "name": "render", "content": projected}]
+    final = await comp.compress_history(history + [{"role": "assistant", "content": "facts " * 5000}])
+    assets = final[0]["context_assets"]
+    assert [ref["url"] for ref in assets if ref["kind"] == "result"] == urls[-3:]
+    assert any(ref["url"] == receipt["path"] for ref in assets)
+
+
+@pytest.mark.parametrize("repeat_inline", [False, True])
+async def test_oversized_signed_urls_recover_from_stored_text_across_folds(tmp_path, repeat_inline):
+    ws = Workspace("alice", LocalFSBackend(tmp_path))
+    urls = [f"https://example.test/{i}?sig=" + "x" * 4050 for i in range(3)]
+    output = json.dumps({"files": urls, "body": "evidence " * 4000})
+    projected = await project_result(ws, "thread", output)
+    path = json.loads(projected)["path"]
+    history = [user("render"), {"role": "tool", "name": "render", "content": projected}]
+    comp = compressor()
+    for turn in range(2):
+        if turn:
+            # A newer stored result makes the first path optional in the index.
+            newer = await project_result(ws, "thread", "other " * 6000)
+            history.append({"role": "tool", "name": "query", "content": newer})
+        if turn and repeat_inline:
+            status = await project_result(ws, "thread", json.dumps({"files": urls}))
+            history.extend([user("check status"), {"role": "tool", "name": "status", "content": status}])
+        history = await comp.compress_history(history + [{"role": "assistant", "content": "facts " * 5000}])
+        assert not comp._disabled_for_run
+        summary = history[0]
+        index = summary["content"].split("[Session asset index]")[1]
+        assert len(index) <= comp.asset_index_chars
+        assert "Result URLs in stored tool text" in index and index.count(path) == 1
+        results = [ref for ref in summary["context_assets"] if ref["kind"] == "result"]
+        assert [ref["url"] for ref in results] == urls
+        assert all(ref["stored_path"] == path for ref in results)
+        if turn and repeat_inline:
+            assert all(ref["tool"] == "status" for ref in results)
+        assert json.loads(ws.file_read(path))["files"] == urls
+
+
+async def test_cancelled_worker_retry_warning_survives_without_summary_help():
+    receipt = {
+        "type": "worker_receipt",
+        "owner": "worker",
+        "task_id": "task-a",
+        "status": "cancelled",
+        "error": "Execution or cleanup outcome is unconfirmed; verify before retrying.",
+        "next_step": "Verify partial results.",
+        "instruction": "Check first. " + "details " * 5000,
+    }
+    history = [user("run"), {"role": "tool", "name": "worker", "content": json.dumps(receipt)}]
+    folded = await compressor().compress_history(
+        history + [{"role": "assistant", "content": "facts " * 5000}]
+    )
+    visible = _history_to_sdk_input(folded)[0]["content"]
+    assert receipt["error"] in visible and receipt["next_step"] in visible
+    assert "Check first." in visible and len(visible) < 1200
+    assert folded[0]["delegation_receipts"] == [receipt]
 
 
 async def test_guide_only_fold_preserves_main_when_reference_is_too_large(monkeypatch):
@@ -534,6 +645,18 @@ async def test_storage_failure_preview_is_explicit_and_never_claims_a_path(tmp_p
     assert receipt["preview"].startswith("start") and receipt["preview"].endswith("finish")
     tools = convert_tools([HugeTool()])
     assert storage_tools(tools, ws, "one") is tools
+
+
+async def test_failed_storage_reserves_preview_before_long_url(tmp_path, monkeypatch):
+    ws = Workspace("alice", LocalFSBackend(tmp_path))
+    monkeypatch.setattr(settings, "TOOL_RESULT_MAX_INLINE_BYTES", 2048)
+    monkeypatch.setattr(ws, "file_write", Mock(side_effect=OSError("offline")))
+    body = json.dumps({"note": "IMPORTANT_RESULT", "file_url": "https://x/" + "x" * 1793, "data": "a" * 4000})
+    result = await project_result(ws, "thread", body)
+    assert len(result.encode()) <= 2048
+    receipt = json.loads(result)
+    assert not receipt["stored_complete"] and receipt["path"] is None
+    assert "IMPORTANT_RESULT" in receipt["preview"] and receipt["preview"].endswith(body[-20:])
 
 
 async def test_small_custom_window_bounds_summary_and_preserves_user_constraint(monkeypatch):

@@ -40,7 +40,14 @@ from utils.context_recovery import (
     split_transcript,
 )
 from utils.logger import logger
-from utils.skill_history import clear_old_guides, retain_current_guides, skill_loads, unload_skill_documents
+from utils.skill_history import (
+    clear_old_guides,
+    has_main_guide,
+    retain_current_guides,
+    skill_loads,
+    skill_request,
+    unload_skill_documents,
+)
 from utils.token_counter import count_tokens
 from utils.usage import record_provider_usage
 
@@ -238,6 +245,7 @@ class HistoryCompressor:
                     "delivery_events",
                     "delegation_receipts",
                     "skill_reloads",
+                    "skill_reference_unloaded",
                     "context_assets",
                     "latest_request",
                     "todo_tasks",
@@ -434,7 +442,6 @@ class HistoryCompressor:
     @staticmethod
     def skill_reload_index(messages: list[dict]) -> list[dict]:
         rows = [row for message in messages for row in message.get("skill_reloads", [])]
-        rows.extend(args for _, args in skill_loads(messages, include_unloaded=True))
         # A requested guide is a reload hint, never proof that its tools may be restored.
         for message in messages:
             for call in message.get("tool_calls", []):
@@ -445,12 +452,8 @@ class HistoryCompressor:
                     args = json.loads(function.get("arguments", "{}"))
                 except (ValueError, TypeError):
                     continue
-                if isinstance(args, dict) and args.get("action") in ("get", "get_ref") and args.get("name"):
-                    rows.append(args)
-        rows = [{key: row[key] for key in ("action", "name", "ref_filename") if row.get(key)} for row in rows]
-        for row in rows:
-            if row.get("action") == "get":
-                row.pop("ref_filename", None)
+                rows.append(args)
+        rows = [request for row in rows if (request := skill_request(row))]
         return list({(row.get("name"), row.get("ref_filename")): row for row in rows}.values())[-50:]
 
     @staticmethod
@@ -577,9 +580,9 @@ class HistoryCompressor:
         live = set()
         for message, args in skill_loads(kept + tail):
             name = args["name"]
-            if f"Skill document `{name}/SKILL.md`" in str(message.get("content", "")):
+            if has_main_guide(message, name):
                 live.add((name, None))
-            if args["action"] == "get_ref":
+            if args["action"] == "get_ref" and not message.get("skill_reference_unloaded"):
                 live.add((name, args.get("ref_filename")))
         # Never tell the summary model to reload a guide that survived the fold.
         older = [

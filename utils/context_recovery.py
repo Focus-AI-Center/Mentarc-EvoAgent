@@ -16,6 +16,19 @@ CONTINUATION_NOTE = (
     "Continue unfinished work using later user messages. Do not repeat delivered output or rerun completed actions."
 )
 _RESULT_FIELDS = ("details_url", "file_url", "download_url", "artifact_url", "image_path")
+# Full receipts stay in delegation_receipts. Only resumption state belongs
+# in the bounded model-visible index, regardless of worker call volume.
+_RECEIPT_FIELDS = {
+    "type",
+    "owner",
+    "task_id",
+    "status",
+    "output_dir",
+    "delivery_complete",
+    "resume_agent",
+    "resume_task_id",
+    "questions_for_parent",
+}
 _URL_RE = re.compile(r"(?:https?|ffs)://[^\s<>`\"\)\]]+")
 
 
@@ -43,7 +56,7 @@ def collect_assets(messages):
     """Read explicit envelopes; nested source URLs are not promoted to results."""
     refs = {}
 
-    def add(kind, url, tool="", field="", batch=None):
+    def add(kind, url, tool="", field="", batch=None, stored_path=None):
         if kind == "stored":
             if is_tool_result_path(url):
                 refs.pop((kind, url), None)
@@ -57,8 +70,14 @@ def collect_assets(messages):
             return
         # The same URL can be both a generated result and a later upload.
         refs.pop(("source", url), None)
-        refs.pop((kind, url), None)
+        previous = refs.pop((kind, url), None)
         refs[kind, url] = {"kind": kind, "url": url, "tool": tool, "field": field}
+        if kind == "result":
+            # Inline status updates refresh recency without replacing the stored copy.
+            if is_tool_result_path(stored_path):
+                refs[kind, url]["stored_path"] = stored_path
+            elif previous and "stored_path" in previous:
+                refs[kind, url]["stored_path"] = previous["stored_path"]
         if kind == "upload" and batch:
             refs[kind, url]["batch"] = batch
 
@@ -71,6 +90,7 @@ def collect_assets(messages):
                     ref.get("tool", ""),
                     ref.get("field", ""),
                     ref.get("batch"),
+                    ref.get("stored_path"),
                 )
         content = message.get("content") or ""
         if not isinstance(content, str):
@@ -128,8 +148,9 @@ def collect_assets(messages):
             continue
         if not isinstance(data, dict):
             continue
-        if data.get("stored_complete") is True:
-            add("stored", data.get("path"), message.get("name", ""))
+        stored_path = data.get("path") if data.get("stored_complete") is True else None
+        if stored_path:
+            add("stored", stored_path, message.get("name", ""))
         if tool_observation(data)["status"] in ("error", "unknown"):
             continue
         tool = message.get("name") or "unknown"
@@ -141,7 +162,8 @@ def collect_assets(messages):
                 continue
             for item in items:
                 if isinstance(item, str):
-                    add("result", item, tool, container)
+                    backup = stored_path if container == "artifact_refs" else None
+                    add("result", item, tool, container, stored_path=backup)
                 elif isinstance(item, dict):
                     for field in ("url", "file_url", "download_url", "image_path"):
                         add("result", item.get(field), tool, f"{container}.{field}")
@@ -235,23 +257,12 @@ def render_index(messages, receipts, reloads, budget, *, questions=None, catalog
             compact = {
                 key: value
                 for key, value in receipt.items()
-                if key
-                not in (
-                    "summary",
-                    "agent_instruction",
-                    "artifact_refs",
-                    "delivery_id",
-                    "session_id",
-                    "delivered_codes",
-                    "artifacts",
-                    "tool_outcomes",
-                    "files",
-                    "notice",
-                    "elapsed_seconds",
-                    "files_truncated",
-                )
-                and (questions is None or key != "pending_questions")
+                if key in _RECEIPT_FIELDS or (questions is None and key == "pending_questions")
             }
+            for key in ("error", "next_step", "instruction"):
+                value = receipt.get(key)
+                if isinstance(value, str) and value:
+                    compact[key] = " ".join(value.split())[:192]
             parts.append("  " + json.dumps(compact, ensure_ascii=False))
     text = "\n".join(parts)
     if len(text) > budget:
@@ -260,18 +271,55 @@ def render_index(messages, receipts, reloads, budget, *, questions=None, catalog
     required = pinned.union(preferred or ())
     if preferred is not None:
         ranked = [(i, ref) for i, ref in ranked if ref["url"] in required]
-    if any(ref["kind"] == "stored" for _, ref in ranked):
+    if any(ref["kind"] == "stored" or "stored_path" in ref for _, ref in ranked):
         text += "\n- Stored tool text: read the workspace path with workspace_file and follow next_offset."
     if len(text) > budget:
         raise ValueError("recovery hints exceed index budget")
+
+    # Keep exact URLs in session metadata. Only shorten the model view when
+    # required entries overflow and a complete stored copy is available.
+    lines = {}
+    backups = {}
+    stored = {}
+    remaining = budget - len(text)
+    for index, ref in ranked:
+        visible = {key: value for key, value in ref.items() if key != "stored_path"}
+        line = "\n- " + json.dumps(visible, ensure_ascii=False)
+        lines[index] = line
+        if ref["kind"] == "stored":
+            stored[ref["url"]] = index
+        if ref["url"] in required:
+            remaining -= len(line)
+            if path := ref.get("stored_path"):
+                backups.setdefault(path, []).append(index)
+    if remaining < 0:
+        for path, indices in backups.items():
+            pointer = "\n- Result URLs in stored tool text: " + json.dumps(path, ensure_ascii=False)
+            saving = sum(len(lines[i]) for i in indices) - len(pointer)
+            # Only required paths have already been charged to the budget.
+            if path in stored and path in required:
+                saving += len(lines[stored[path]])
+            if saving <= 0:
+                continue
+            for i in indices:
+                lines[i] = ""
+            if path in stored:
+                lines[stored[path]] = ""
+            lines[indices[0]] = pointer
+            remaining += saving
+            if remaining >= 0:
+                break
+    if remaining < 0:
+        raise ValueError("a required recovery URL cannot fit the asset index budget")
     selected = []
     for index, ref in ranked:
-        line = "\n- " + json.dumps(ref, ensure_ascii=False)
-        if len(text) + len(line) <= budget and len(selected) < 100:
-            text += line
-            selected.append((index, ref))
-        elif ref["url"] in required:
-            raise ValueError("a required recovery URL cannot fit the asset index budget")
+        line = lines[index]
+        if ref["url"] not in required:
+            if len(line) > remaining:
+                continue
+            remaining -= len(line)
+        text += line
+        selected.append((index, ref))
     return (text if len(parts) > 1 or selected else ""), [ref for _, ref in sorted(selected)]
 
 

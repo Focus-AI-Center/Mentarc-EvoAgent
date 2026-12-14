@@ -65,8 +65,9 @@ history and result files. Snapshots include both. Deleting a session removes
 only its own stored results.
 
 On a failed write the receipt has `stored_complete=false` and no usable path.
-Only the preview is available. Guides, workspace reads, tool discovery, HTML
-delivery, questions, tasks, schedules and delegation protocols stay inline.
+A quarter of the inline byte limit is reserved for the preview before adding URLs.
+Guides, workspace reads, tool discovery, HTML delivery, questions, tasks,
+schedules and delegation protocols stay inline.
 Storage is independent of the history compression level. Set
 `TOOL_RESULT_STORAGE_ENABLED=false` to disable it.
 
@@ -127,8 +128,11 @@ therefore save less space than moderate or aggressive compression.
 A deterministic index preserves task identities, skill reload pointers and
 typed resource references across compression:
 
-- Task receipts retain the owner, task ID, status and pending questions. Long
-  receipt prose and duplicate file lists do not consume the index budget.
+- The index contains task identity, status, output directory, resume routing
+  and outstanding questions. Error, next step and instruction fields each retain
+  up to 192 characters so retry warnings survive compression. Full receipts,
+  including worker call logs and file lists, stay in structured session data
+  outside the index budget.
 - Pending question identities and answer routes follow a deterministic path.
   Answered questions are removed, including when an old waiting receipt remains
   in a summary. Questions that cannot fit the recovery budget prevent compression.
@@ -145,7 +149,13 @@ typed resource references across compression:
   copied from the original records rather than reconstructed by the summary.
 
 The index holds up to 100 complete references. Code protects the latest three
-explicit results, latest upload group and latest stored tool path. Mentioning
+explicit results, latest upload group and latest stored tool path. Large tool
+results reserve receipt space for the newest three complete output URLs first,
+then add older links within the remaining allowance. The full output stays in
+the workspace after a successful write. When required links exceed the index
+budget, the model receives one recovery path per affected stored result.
+Structured session data retains the complete URLs and their paths for later
+folds. Links without a stored copy still require space in the index. Mentioning
 or fetching an old URL leaves upload and result order unchanged. When
 optional references fit the prompt budget, the final summary request asks for
 a `<retained_refs>` array of candidate IDs. Code resolves IDs to exact original
@@ -158,8 +168,11 @@ Older optional records can be evicted. Metadata keeps chronological order.
 Moderate compression keeps the latest turn's original guide pairs within a
 separate budget. Main documents have priority over references. Within each
 group newer loads have priority. A current reference can retain its original
-main guide from a prior turn. The same priority applies when unloading a large
-guide alone frees enough space to skip the summary call.
+main guide from a prior turn. When a first `get_ref` returns both documents,
+the compressor budgets them separately within the same call. If only the main
+guide fits, the result retains that guide and a reference reload hint. A later
+load of the same reference removes the obsolete hint. The same priority applies when unloading a large guide alone frees enough space
+to skip the summary call.
 The mounter keeps tools required by surviving guides and releases the other
 skill grants. Unloaded documents can be retrieved using their reload pointers.
 Resident tools and independent search grants have separate lifecycles.

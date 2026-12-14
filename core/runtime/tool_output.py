@@ -47,15 +47,24 @@ def _receipt(text, path, limit):
     }
     if observation["is_error"]:
         data["error"] = observation["error"][:120]
-    # Preserve typed output references when they fit, without cutting URLs.
+    # Reserve space for the newest three complete URLs before filling the
+    # optional reference allowance. Recovery expects chronological order.
     artifacts = []
-    for item in observation["artifacts"]:
+    available = limit - len(json.dumps(dict(data, artifact_refs=[], preview=""), ensure_ascii=False).encode())
+    if path is None:
+        # Without a stored copy the preview is the only recoverable text.
+        available -= limit // 4
+    used = 0
+    for index, item in enumerate(reversed(observation["artifacts"])):
         if len(artifacts) >= 100:
             break
-        if len(json.dumps(artifacts + [item["url"]], ensure_ascii=False).encode()) <= limit // 3:
+        allowance = available if index < 3 else min(available, limit // 3 - 2)
+        size = len(json.dumps(item["url"], ensure_ascii=False).encode()) + (2 if artifacts else 0)
+        if used + size <= allowance:
             artifacts.append(item["url"])
+            used += size
     if artifacts:
-        data["artifact_refs"] = artifacts
+        data["artifact_refs"] = artifacts[::-1]
     size = limit // 16
     while True:
         data["preview"] = text[:size] + "\n...\n" + text[-size:] if size else ""

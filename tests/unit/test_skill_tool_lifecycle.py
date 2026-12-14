@@ -158,6 +158,129 @@ async def test_reference_first_load_includes_main_guide_and_failed_get_does_not_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tail,keep_ref", [(0, False), (2, False), (10, False), (0, True), (2, True)])
+async def test_first_reference_budgets_main_separately_without_splitting_the_call(runtime, tail, keep_ref):
+    agent = Agent(name="worker", tools=convert_tools(runtime.tools))
+    await runtime.mounter.bind(agent, await configure_agent_tools(agent))
+    params = SkillParams(action="get_ref", name="workflow", ref_filename="rules.md")
+    combined = await runtime.tool(params)
+    guide, reference = combined.split("\n\n`skills/workflow/references/rules.md`:", 1)
+    history = [{"role": "user", "content": "task"}]
+    if tail != 10:
+        history.append({"role": "assistant", "content": "facts " * 8000})
+    history.extend(pair(combined, action="get_ref", call_id="ref"))
+    comp = HistoryCompressor(
+        max_history_tokens=1000,
+        min_messages_to_keep=tail,
+        keep_skill_tokens=20000 if keep_ref else 5000,
+        async_client=SimpleNamespace(),
+    )
+    comp.compaction_callbacks.append(runtime.mounter.on_context_compacted)
+    comp.summarize_conversation_segment = AsyncMock(return_value="Progress")
+    result = await comp.compress_history(history)
+    assert result is not history and history[-1]["content"] == combined
+    assert "business" in await visible(agent)
+    assert runtime.tool._got_skills == {"workflow"}
+    sdk = _history_to_sdk_input(result)
+    assert [item["call_id"] for item in sdk if "call_id" in item] == ["ref", "ref"]
+    assert result[-1]["content"].startswith(guide)
+    if tail == 10:
+        comp.summarize_conversation_segment.assert_not_called()
+    else:
+        assert "ORIGINAL_GUIDE" not in str(comp.summarize_conversation_segment.await_args)
+        assert "EXACT_REFERENCE" not in str(comp.summarize_conversation_segment.await_args)
+        assert result[0]["skill_reloads"] == (
+            [] if keep_ref else [{"action": "get_ref", "name": "workflow", "ref_filename": "rules.md"}]
+        )
+    if keep_ref:
+        assert result[-1]["content"] == combined
+    else:
+        assert "EXACT_REFERENCE" not in str(result)
+        assert "get_ref" in result[-1]["content"]
+        assert (await runtime.tool(params)).endswith(reference)
+
+
+@pytest.mark.asyncio
+async def test_combined_reference_reloads_once_across_folds_with_path_alias(runtime):
+    first = await runtime.tool(
+        SkillParams(action="get_ref", name="workflow", ref_filename="references/rules.md")
+    )
+    combined = pair(first, action="get_ref", call_id="initial")
+    combined[0]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"action": "get_ref", "name": "workflow", "ref_filename": "references/rules.md"}
+    )
+    comp = HistoryCompressor(
+        max_history_tokens=1000,
+        min_messages_to_keep=0,
+        keep_skill_tokens=5000,
+        async_client=SimpleNamespace(),
+    )
+    comp.summarize_conversation_segment = AsyncMock(return_value="Progress")
+    comp.compaction_callbacks.append(runtime.mounter.on_context_compacted)
+    history = [{"role": "user", "content": "run"}, *combined]
+    folded = await comp.compress_history(history)
+    assert folded[0]["skill_reloads"] == [
+        {"action": "get_ref", "name": "workflow", "ref_filename": "rules.md"}
+    ]
+    assert "EXACT_REFERENCE" not in str(folded)
+    assert "Reference unloaded." in str(folded)
+    fresh = await runtime.tool(SkillParams(action="get_ref", name="workflow", ref_filename="rules.md"))
+    assert "ORIGINAL_GUIDE" not in fresh
+    reloaded = pair(fresh, action="get_ref", call_id="reload")
+    comp.keep_skill_tokens = 20000
+    final = await comp.compress_history(
+        folded + [*reloaded, {"role": "assistant", "content": "facts " * 8000}]
+    )
+    assert final[0]["skill_reloads"] == []
+    assert loaded_skill_names(final) == ["workflow"]
+    assert "Reference unloaded." not in str(final)
+    assert final[-1] == reloaded[-1]
+    assert "EXACT_REFERENCE" not in str(final[:-1])
+    assert runtime.mounter.loaded == {"workflow"}
+    # Cheap cleanup before a summary also removes a duplicate embedded body.
+    comp.max_history_tokens = comp.calculate_history_tokens(history + reloaded) * 2
+    cleaned = await comp.compress_history(history + reloaded, turn_start=True)
+    assert "ORIGINAL_GUIDE" in cleaned[2]["content"] and "EXACT_REFERENCE" not in cleaned[2]["content"]
+    assert "Reference unloaded." not in str(cleaned)
+    assert cleaned[-1] == reloaded[-1]
+
+
+@pytest.mark.asyncio
+async def test_combined_reference_ignores_guide_examples_and_keeps_short_refs_at_exact_budget(runtime):
+    marker = "\n\n`skills/workflow/references/rules.md`:"
+    instructions = "Example\n\nAvailable references (demo):" + marker + " sample\nFINAL_CONSTRAINT"
+    manager = SkillManager(runtime.workspace)
+    manager.save_user_skill(
+        "alice",
+        Skill(
+            name="workflow",
+            description="Example",
+            instructions=instructions,
+            references={"rules.md": "facts " * 5000},
+        ),
+    )
+    params = SkillParams(action="get_ref", name="workflow", ref_filename="rules.md")
+    combined = await runtime.tool(params)
+    comp = HistoryCompressor(
+        max_history_tokens=1000,
+        keep_skill_tokens=2000,
+        min_messages_to_keep=10,
+        async_client=SimpleNamespace(),
+    )
+    history = [{"role": "user", "content": "first"}, *pair(combined, action="get_ref")]
+    folded = await comp.compress_history(history)
+    assert instructions in folded[-1]["content"]
+    assert "facts " not in folded[-1]["content"]
+    tiny = pair(combined.rsplit(marker, 1)[0] + marker + "\n\n```\nx\n```", action="get_ref")
+    comp.min_messages_to_keep = 0
+    comp.keep_skill_tokens = comp.calculate_history_tokens(tiny)
+    comp.summarize_conversation_segment = AsyncMock(return_value="Progress")
+    result = await comp.compress_history([{"role": "assistant", "content": "facts " * 5000}, *tiny])
+    assert result[-1] == tiny[-1]
+    assert not result[0]["skill_reloads"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("level", ["light", "moderate", "aggressive"])
 async def test_compression_unloads_tools_and_dedup_then_reload_restores_exact_guides(runtime, level):
     agent = Agent(name="worker", tools=convert_tools(runtime.tools))
