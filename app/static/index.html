@@ -2789,6 +2789,7 @@ const TOOL_LABELS = {
   sub_agent: 'Sub-agent',
   worker: 'Worker',
   worker_status: 'Worker results',
+  context_compaction: 'Compacting context',
   worker_progress: 'Worker progress',
   workspace_file: 'Workspace file',
   parent_history: 'Parent agent history',
@@ -2839,6 +2840,7 @@ const TOOL_ICONS = {
   sub_agent: svgIcon('bot'),
   worker: svgIcon('bot'),
   worker_status: svgIcon('clipboard'),
+  context_compaction: svgIcon('clock'),
   worker_progress: svgIcon('clock'),
   workspace_file: svgIcon('save'),
   parent_history: svgIcon('history'),
@@ -3750,6 +3752,8 @@ async function send() {
           if (m.tools && m.tools.length) parts.push(m.tools.join(', '));
           if (m.usage && m.usage.requests) parts.push((m.usage.total_tokens / 1000).toFixed(1) + 'k used tokens');
           if (m.context_tokens || m.tokens) parts.push(((m.context_tokens || m.tokens) / 1000).toFixed(1) + 'k context tokens');
+          if (m.compression_threshold_tokens) parts.push((m.compression_threshold_tokens / 1000).toFixed(1) + 'k compression threshold');
+          if (m.compression_count) parts.push((m.compression_saved_tokens / 1000).toFixed(1) + 'k saved');
           if (m.skill) parts.push(skillLabel(m.skill.name) + ' · ' + m.skill.type);
           footer.textContent = parts.join(' · ');
           bubble.parentElement.appendChild(footer);

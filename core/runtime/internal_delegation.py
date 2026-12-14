@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import aclosing
 
+from core.runtime.compaction_progress import PROGRESS_NAME
 from core.runtime.interruption import _protected
 from core.runtime.workers import WorkerJob
 from utils.tool_results import tool_observation
@@ -44,7 +45,7 @@ async def run_internal_delegation(runner, task, context, task_id, emit, *, works
                     data = json.loads(event.get("content") or "{}")
                 except (ValueError, TypeError):
                     continue
-                if not isinstance(data, dict):
+                if not isinstance(data, dict) or data.get("name") == PROGRESS_NAME:
                     continue
                 if code == 10:
                     questions.append(data)

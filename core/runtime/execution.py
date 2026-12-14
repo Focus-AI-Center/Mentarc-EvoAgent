@@ -146,11 +146,20 @@ class SDKRunSession:
         on_history=None,
         event_stream=_stream_sdk_events,
         usage_category="main",
+        workspace=None,
+        session_id=None,
     ):
         self.journal = ExecutionJournal()
         self.tools, self.event_stream = tools, event_stream
         self.compaction = SDKContextCompaction(
-            agent, compressor, history, tools, on_history=on_history, on_compacted=self.journal.checkpoint
+            agent,
+            compressor,
+            history,
+            tools,
+            on_history=on_history,
+            on_compacted=self.journal.checkpoint,
+            workspace=workspace,
+            session_id=session_id,
         )
         self.result = None
         self.interrupted = False
@@ -186,7 +195,11 @@ class SDKRunSession:
 
     async def stream(self):
         try:
-            async with aclosing(self.event_stream(self.result, self.tools, observer=self.observe)) as events:
+            async with aclosing(
+                self.event_stream(
+                    self.result, self.tools, observer=self.observe, compressor=self.compaction.compressor
+                )
+            ) as events:
                 async for event in events:
                     yield event
         except BaseException:

@@ -143,13 +143,12 @@ Reading a reference first also includes the main guide, so dependencies are not
 granted with the reference alone. Reference text still comes directly from the
 workspace, without a sandbox invocation.
 
-When history compression actually changes context, original skill and reference
-texts are replaced with reload instructions before any LLM summarization. The
-mounter removes skill-introduced tools, clears skill-specific visibility grants
-and resets the skill tool's loaded-document cache. Resident tools and independent
-tool-search grants remain available. A later `skill(get)` returns the exact
-guide again and restores its tools. Disabled compression or a failed summary
-leaves the original guides and grants intact.
+Moderate compression retains budgeted current-turn guides with their tool
+grants. Dropped documents receive reload pointers. The mounter removes tools
+that no surviving guide requires and updates the loaded-document cache.
+Resident tools and independent search grants remain available. A later
+`skill(get)` restores the exact document and its tools. Failed summaries
+leave the original documents and grants intact.
 
 Compression runs at turn boundaries and before SDK model requests, after the
 preceding parallel tool batch has completed. The same compressor and lifecycle

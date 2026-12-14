@@ -30,12 +30,14 @@ from core.agent_registry import AgentTypeConfig, load_agent_config
 from core.agent_registry import list_agent_types as list_agent_types
 from core.agent_registry import match_agent as match_agent
 from core.context_compaction import CompactingAgent as _SDKAgent
+from core.context_compaction import configure_initial_budget
 from core.mcp import MCPToolManager
 from core.plugins import _normalize_plugin_name, initialize_plugins
 from core.plugins.ask_user import AskUserQuestionTool
 from core.plugins.internal import MemoryTool, SkillTool, UpdateUserProfileTool
-from core.plugins.todo_manager import TodoManagerTool
+from core.plugins.todo_manager import TodoManagerTool, restore_todos
 from core.plugins.workspace_files import WorkspaceFileTool
+from core.runtime.compaction_progress import compact_at_turn_start
 from core.runtime.delegation_context import DELEGATED_AGENT_INSTRUCTION, delegated_input
 from core.runtime.events import _stream_sdk_events
 from core.runtime.execution import SDKRunSession
@@ -53,6 +55,7 @@ from core.skills.manager import SkillManager
 from core.skills.tool_mounting import SkillToolMounter
 from core.tool_search import configure_agent_tools
 from utils.context_assets import memory_index_context, skill_location_context
+from utils.context_budget import MODEL_OUTPUT_TOKENS, ContextBudgetError
 from utils.history_compressor import HistoryCompressor
 from utils.logger import logger
 from utils.skill_history import loaded_skill_names
@@ -354,6 +357,7 @@ class SubAgentRunner:
             history = _sanitize_history(raw)
 
         self._persistence.loaded(lambda: history)
+        restore_todos(tools, history)
         try:
             answer = resolve_answer(history, self.answer_to)
         except QuestionRoutingError as exc:
@@ -361,27 +365,13 @@ class SubAgentRunner:
             yield {"code": 3, "content": "stream_end"}
             return
 
-        # 3b. Compress history if needed
-        compressor = HistoryCompressor(
-            compression_level=COMPRESSION_LEVEL,
-            async_client=_create_async_client(),
-        )
-        compressor.compaction_callbacks.append(mounter.on_context_compacted)
-        if compressor.should_compress(history):
-            history = await compressor.compress_history(history)
-            logger.info(f"Sub-agent history compressed: {len(history)} messages remaining")
-
-        # 4. Auto-inject configured skills
-        await self._inject_skills(history)
-        await mounter.restore(history)
-
-        # 5. Create SDK Agent
+        # 4. Resolve the SDK's initially visible tools before budgeting history.
         agent = _SDKAgent(
             name=f"SubAgent-{self.config.name}",
             instructions=system_prompt,
             model=self.config.model or MODEL,
             tools=convert_tools(tools, policy=self.policy),
-            model_settings=ModelSettings(temperature=0.5, max_tokens=16000),
+            model_settings=ModelSettings(temperature=0.5, max_tokens=MODEL_OUTPUT_TOKENS),
             tool_use_behavior=question_tool_behavior(),
         )
         catalog = await configure_agent_tools(
@@ -396,13 +386,44 @@ class SubAgentRunner:
         )
         await mounter.bind(agent, catalog)
 
+        compressor = HistoryCompressor(
+            compression_level=COMPRESSION_LEVEL,
+            async_client=_create_async_client(),
+        )
+        compressor.compaction_callbacks.append(mounter.on_context_compacted)
+        compressor.deadline = t_start + self.config.timeout
+        try:
+            await configure_initial_budget(agent, compressor)
+        except ContextBudgetError as exc:
+            self.run_status, self.failure = "failed", str(exc)
+            yield {"code": 0, "content": self.failure}
+            yield {"code": 3, "content": "stream_end"}
+            return
+        async with aclosing(compact_at_turn_start(compressor, history)) as rows:
+            async for row in rows:
+                if isinstance(row, list):
+                    history = row
+                else:
+                    yield row
+
+        # 5. Mount only the guides that survived compression plus this turn's loads.
+        await self._inject_skills(history)
+        await mounter.restore(history)
+
         # Add user message to history before running
         history.append(user_message(delegated_input(user_input, context), answer, self.attachments))
         self._persistence.user_message_added()
 
         input_messages = _history_to_sdk_input(history)
         session = SDKRunSession(
-            agent, compressor, history, tools, event_stream=_stream_sdk_events, usage_category="child"
+            agent,
+            compressor,
+            history,
+            tools,
+            event_stream=_stream_sdk_events,
+            usage_category="child",
+            workspace=self.workspace,
+            session_id=self.session_id,
         )
         self._persistence.loaded(session.snapshot)
 
@@ -412,6 +433,7 @@ class SubAgentRunner:
         result = None
         try:
             async with asyncio.timeout(self.config.timeout):
+                compressor.deadline = time.monotonic() + self.config.timeout
                 session.start(
                     Runner.run_streamed, agent, input=input_messages, max_turns=self.config.max_steps
                 )
@@ -434,12 +456,14 @@ class SubAgentRunner:
 
         # 8. Metrics
         elapsed = time.monotonic() - t_start
+        final_history = session.snapshot() if result else history
         yield {
             "code": 6,
             "content": json.dumps(
                 {
                     "agent_type": self.config.name,
                     "elapsed_seconds": round(elapsed, 2),
+                    **compressor.metrics(final_history),
                     **usage_payload(),
                 },
                 ensure_ascii=False,
@@ -448,7 +472,7 @@ class SubAgentRunner:
 
         # Save through the same component used by cancellation cleanup.
         try:
-            await self._persistence.save(session.snapshot() if result else history)
+            await self._persistence.save(final_history)
         except Exception:
             self.run_status = "failed"
             self.failure = "Sub-agent history could not be saved"

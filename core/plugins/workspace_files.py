@@ -15,6 +15,8 @@ READ_CHARS = 20000
 class WorkspaceFileParams(BaseModel):
     action: Literal["read", "write", "list"]
     path: str = Field(min_length=1, max_length=1024, description="Path relative to the user workspace")
+    offset: int = Field(default=0, ge=0, description="Character or listing offset for the next page")
+    limit: int = Field(default=READ_CHARS, ge=1, le=READ_CHARS)
     content: str | None = Field(default=None, description="Complete UTF-8 text, required for write")
 
 
@@ -27,7 +29,7 @@ class WorkspaceFileTool(BaseTool):
     description = (
         "Read or list workspace text files directly through storage. Use this to inspect worker artifacts. "
         "A worker can also write UTF-8 text in its assigned output directory. "
-        "Read returns up to 20,000 characters; use execute_code for larger selections or binary files."
+        "Read returns up to 20,000 characters. Continue read or list with next_offset as offset."
     )
     param_anno = WorkspaceFileParams
 
@@ -43,10 +45,20 @@ class WorkspaceFileTool(BaseTool):
             text = await ws_call(self.workspace, "file_read", params.path)
             if text is None:
                 return json.dumps({"status": "error", "error": "File not found.", "path": params.path})
-            payload = {"path": params.path, "content": text[:READ_CHARS], "truncated": len(text) > READ_CHARS}
+            end = params.offset + params.limit
+            payload = {
+                "path": params.path,
+                "content": text[params.offset : end],
+                "truncated": len(text) > end,
+            }
+            if len(text) > end:
+                payload["next_offset"] = end
         elif params.action == "list":
             paths = await ws_call(self.workspace, "file_list", params.path)
-            payload = {"files": paths[:100], "truncated": len(paths) > 100}
+            end = params.offset + min(100, params.limit)
+            payload = {"files": paths[params.offset : end], "truncated": len(paths) > end}
+            if len(paths) > end:
+                payload["next_offset"] = end
         else:
             if self.output_dir is None or not params.path.startswith(self.output_dir + "/"):
                 return json.dumps(

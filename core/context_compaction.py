@@ -6,9 +6,18 @@ import json
 from dataclasses import dataclass, field
 
 from agents import Agent
+from agents.run_context import RunContextWrapper
 
 from core.runtime.events import _attach_delivery_events
 from core.runtime.history import _history_to_sdk_input, _sdk_result_to_history
+from core.runtime.tool_output import storage_tools
+
+
+async def configure_initial_budget(agent, compressor):
+    """Use the same ToolSearch gates, policy and instructions as the first SDK request."""
+    context = RunContextWrapper(context=None)
+    tools = await agent.get_all_tools(context)
+    compressor.configure_budget(agent.model, await agent.get_system_prompt(context), tools)
 
 
 @dataclass
@@ -18,13 +27,34 @@ class CompactingAgent(Agent):
     async def get_all_tools(self, run_context):
         # The SDK calls this after the preceding parallel tool batch completes and
         # before taking a fresh snapshot of schemas for the next model request.
+        tools = await super().get_all_tools(run_context)
         if self.context_compaction:
-            await self.context_compaction.before_model()
-        return await super().get_all_tools(run_context)
+            compressor = self.context_compaction.compressor
+            instructions = await self.get_system_prompt(run_context)
+            if hasattr(compressor, "configure_budget"):
+                compressor.configure_budget(self.model, instructions, tools)
+            if await self.context_compaction.before_model():
+                tools = await super().get_all_tools(run_context)
+                compressor.configure_budget(self.model, instructions, tools)
+                compressor.check_history_limit(self.context_compaction.history)
+            return storage_tools(tools, self.context_compaction.workspace, self.context_compaction.session_id)
+        return tools
 
 
 class SDKContextCompaction:
-    def __init__(self, agent, compressor, history, tools, on_history=None, on_compacted=None):
+    def __init__(
+        self,
+        agent,
+        compressor,
+        history,
+        tools,
+        on_history=None,
+        on_compacted=None,
+        *,
+        workspace=None,
+        session_id=None,
+    ):
+        self.workspace, self.session_id = workspace, session_id
         self.compressor = compressor
         self.history = list(history)
         self.tools = tools
@@ -46,6 +76,9 @@ class SDKContextCompaction:
         if self.result is None:
             return
         current = self.snapshot()
+        if not getattr(self.compressor, "compression_enabled", True):
+            self.compressor.check_history_limit(current)
+            return
         if not self.compressor.should_compress(current):
             return
         if (
@@ -64,6 +97,7 @@ class SDKContextCompaction:
                 return
         compressed = await self.compressor.compress_history(current)
         if compressed is current:
+            self.compressor.check_history_limit(current)
             return
         if self.on_compacted:
             self.on_compacted(current)
@@ -74,6 +108,7 @@ class SDKContextCompaction:
         self.result.new_items = []
         if self.on_history:
             self.on_history(compressed)
+        return True
 
     @staticmethod
     def _is_guide_load(call):

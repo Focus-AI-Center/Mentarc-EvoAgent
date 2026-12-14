@@ -17,8 +17,17 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from core.agent_compat import BaseTool
+from utils.context_recovery import latest_todo_tasks
 
 _VALID_STATUSES = {"pending", "in_progress", "completed"}
+
+
+def restore_todos(tools, history):
+    """Seed the lazy update path from either live tool results or a saved summary."""
+    for tool in tools:
+        if tool.name == "todo_manager":
+            tool._history_tasks = latest_todo_tasks(history)
+            break
 
 
 class TodoManagerParams(BaseModel):

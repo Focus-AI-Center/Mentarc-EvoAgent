@@ -27,6 +27,7 @@ from configs.settings import (
 from core.agent_compat import convert_tools
 from core.agent_registry import agent_catalog
 from core.context_compaction import CompactingAgent as _SDKAgent
+from core.context_compaction import configure_initial_budget
 from core.delegation import automatic_task_id, stream_handoff
 from core.mcp import MCPToolManager
 from core.plugins import PLUGIN_CLASSES, initialize_plugins
@@ -39,9 +40,10 @@ from core.plugins.internal import (
     SubAgentTool,
     UpdateUserProfileTool,
 )
-from core.plugins.todo_manager import TodoManagerTool
+from core.plugins.todo_manager import TodoManagerTool, restore_todos
 from core.plugins.workers import WorkerStatusTool, WorkerTool
 from core.plugins.workspace_files import WorkspaceFileTool
+from core.runtime.compaction_progress import PROGRESS_NAME, compact_at_turn_start
 from core.runtime.delegation_context import MAIN_AGENT_DELEGATION_INSTRUCTION, delegation_snapshot
 from core.runtime.events import _attach_delivery_events as _attach_delivery_events
 from core.runtime.events import _find_sub_agent_tool, _stream_sdk_events
@@ -63,7 +65,8 @@ from core.skills.matcher import SkillMatcher
 from core.skills.tool_mounting import SkillToolMounter
 from core.tool_search import configure_agent_tools
 from utils.context_assets import memory_index_context, skill_location_context
-from utils.history_compressor import HistoryCompressor
+from utils.context_budget import MODEL_OUTPUT_TOKENS, ContextBudgetError
+from utils.history_compressor import CompressionUnavailable, HistoryCompressor
 from utils.logger import logger
 from utils.skill_history import loaded_skill_names
 from utils.usage import current_usage, usage_payload, usage_scope
@@ -374,11 +377,17 @@ class EvoAgent:
         async with aclosing(stream_handoff(tool, params, skill, self.history)) as events:
             async for event in events:
                 yield event
-        async with aclosing(self._stream_agent_events(user_input, append_user=False)) as events:
-            async for event in events:
-                yield event
+        try:
+            async with aclosing(self._stream_agent_events(user_input, append_user=False)) as events:
+                async for event in events:
+                    yield event
+        except (CompressionUnavailable, ContextBudgetError) as exc:
+            # The child may have delivered work already. Keep its exact receipt
+            # even when the parent cannot fit the follow-up inference.
+            yield {"code": 2, "content": f"Agent error: {exc}"}
         await self._post_session()
         if ENABLE_METRICS:
+            compressor = getattr(self, "_compressor", None)
             yield {
                 "code": 6,
                 "content": json.dumps(
@@ -386,6 +395,7 @@ class EvoAgent:
                         "total_ms": int((time.monotonic() - started) * 1000),
                         "skill": {"name": skill.name, "type": "handoff"} if skill else None,
                         "task_id": params.task_id,
+                        **(compressor.metrics(self.history) if compressor else {}),
                         **usage_payload(),
                     }
                 ),
@@ -472,34 +482,7 @@ class EvoAgent:
                 break
 
     def _inject_history_todos(self):
-        """Inject last todo snapshot from session history into todo_manager.
-
-        Scans history in reverse for the last todo_manager tool result.
-        If found and has incomplete tasks, sets tool._history_tasks for
-        lazy restore on next update call.
-        """
-        last_tasks = None
-        for msg in reversed(self.history):
-            if msg.get("role") != "tool":
-                continue
-            try:
-                result = json.loads(msg.get("content", ""))
-                if (
-                    isinstance(result, dict)
-                    and isinstance(result.get("tasks"), list)
-                    and result["tasks"]
-                    and "status" in result["tasks"][0]
-                ):
-                    last_tasks = result["tasks"]
-                    break
-            except (json.JSONDecodeError, TypeError):
-                continue
-        if not last_tasks:
-            return
-        for tool in self.tools:
-            if getattr(tool, "name", "") == "todo_manager":
-                tool._history_tasks = last_tasks
-                break
+        restore_todos(self.tools, self.history)
 
     # --- Agent Execution ---
 
@@ -521,7 +504,7 @@ class EvoAgent:
             tools=sdk_tools,
             model_settings=ModelSettings(
                 temperature=0.5,
-                max_tokens=16000,
+                max_tokens=MODEL_OUTPUT_TOKENS,
                 top_p=0.7,
             ),
             tool_use_behavior=question_tool_behavior(),
@@ -545,7 +528,7 @@ class EvoAgent:
             if getattr(self, "_persistence", None):
                 self._persistence.user_message_added()
 
-        agent = await self._create_sdk_agent()
+        agent = getattr(self, "_turn_agent", None) or await self._create_sdk_agent()
         try:
             # Re-entry appends tool facts, never another user message or a replayed tool call.
             for attempt in range(3):
@@ -554,6 +537,8 @@ class EvoAgent:
                     self._compressor,
                     self.history,
                     self.tools,
+                    workspace=self.workspace,
+                    session_id=self.session_id,
                     on_history=lambda history: setattr(self, "history", history),
                     event_stream=_stream_sdk_events,
                 )
@@ -602,12 +587,15 @@ class EvoAgent:
         t_start = time.monotonic()
 
         self._workers = WorkerRegistry(self.workspace, self.session_id)
+        self._compressor.deadline = lambda: self._workers.reply_deadline if self._workers.jobs else None
+        self._turn_agent = None
         for tool in self.tools:
             if tool.name in ("worker", "worker_status"):
                 tool.registry = self._workers
 
         # 1. Load session data (history + context)
         await self.load_session()
+        self._inject_history_todos()
 
         source_input = self.original_input if self.original_input is not None else user_input
         self._delegation_snapshot = delegation_snapshot(source_input, self.history, self.attachments)
@@ -620,6 +608,7 @@ class EvoAgent:
             return
         self._delegation_snapshot["answer_to"] = self._answer
         if self._answer and self._answer.get("task_id"):
+            await self._skill_tools.restore(self.history)
             self._match_result = None
             params = SubAgentParams(
                 task=user_input,
@@ -632,8 +621,19 @@ class EvoAgent:
             return
 
         # 2. Compress history if needed (before skill injection)
-        if self._compressor.should_compress(self.history):
-            self.history = await self._compressor.compress_history(self.history)
+        self._turn_agent = await self._create_sdk_agent()
+        try:
+            await configure_initial_budget(self._turn_agent, self._compressor)
+        except ContextBudgetError as exc:
+            yield {"code": 0, "content": str(exc)}
+            yield {"code": 3, "content": "stream_end"}
+            return
+        async with aclosing(compact_at_turn_start(self._compressor, self.history)) as rows:
+            async for row in rows:
+                if isinstance(row, list):
+                    self.history = row
+                else:
+                    yield row
         await self._skill_tools.restore(self.history)
 
         # 3. Skill matching (appends synthetic messages after compressed history)
@@ -648,10 +648,7 @@ class EvoAgent:
                 yield event
             return
 
-        # 4. Inject last todo snapshot for cross-turn resume
-        self._inject_history_todos()
-
-        # 5. Run agent via OpenAI Agents SDK
+        # 4. Run agent via OpenAI Agents SDK
         yield {"code": 3, "content": "stream_start"}
 
         # Emit skill injection as tool card (only when actually injected this turn)
@@ -688,10 +685,11 @@ class EvoAgent:
                 async for event in events:
                     content = event.get("content", "")
                     if event.get("code") == 4:
-                        steps += 1
                         try:
                             info = json.loads(content)
-                            tools_used.add(info.get("name", ""))
+                            if info.get("name") != PROGRESS_NAME:
+                                steps += 1
+                                tools_used.add(info.get("name", ""))
                         except Exception:
                             pass
                     yield event
@@ -717,7 +715,7 @@ class EvoAgent:
                         "steps": steps,
                         "tools": list(tools_used),
                         "tokens": count_messages_tokens(self.history),
-                        "context_tokens": self._compressor.calculate_history_tokens(self.history),
+                        **self._compressor.metrics(self.history),
                         **usage_payload(),
                         "skill": skill_info,
                     }

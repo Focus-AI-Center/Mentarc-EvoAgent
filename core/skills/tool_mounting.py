@@ -17,6 +17,7 @@ class SkillToolMounter:
         self.workspace = workspace
         self.loaded = set()
         self.required = set()
+        self.by_skill = {}
         self.owned = []
         self.agent = None
         self.catalog = None
@@ -42,6 +43,7 @@ class SkillToolMounter:
         new = initialize_plugins(sorted(missing), **self.kwargs)
         self.tools.extend(new)
         self.owned.extend(new)
+        self.by_skill[name] = names
         self.required.update(names)
         self.loaded.add(name)
         if self.agent:
@@ -62,17 +64,22 @@ class SkillToolMounter:
         if catalog:
             await catalog.mount_skill_tools(self.required)
 
-    def on_context_compacted(self):
-        owned_ids = {id(tool) for tool in self.owned}
-        owned_names = {tool.name for tool in self.owned}
+    def on_context_compacted(self, history=()):
+        live = set(loaded_skill_names(history))
+        self.by_skill = {k: v for k, v in self.by_skill.items() if k in live}
+        self.required = set().union(*self.by_skill.values())
+        required = {_normalize_plugin_name(name) for name in self.required}
+        removed = [t for t in self.owned if _normalize_plugin_name(t.name) not in required]
+        owned_ids = {id(tool) for tool in removed}
+        owned_names = {tool.name for tool in removed}
         self.tools[:] = [tool for tool in self.tools if id(tool) not in owned_ids]
         if self.catalog:
-            self.catalog.unmount_skill_tools(owned_names)
+            self.catalog.unmount_skill_tools(owned_names, self.required)
         elif self.agent:
             self.agent.tools[:] = [tool for tool in self.agent.tools if tool.name not in owned_names]
-        self.owned.clear()
-        self.required.clear()
-        self.loaded.clear()
+        self.owned[:] = [tool for tool in self.owned if id(tool) not in owned_ids]
+        self.loaded.intersection_update(live)
         for tool in self.tools:
             if tool.name == "skill":
                 tool.on_context_compacted()
+                tool._got_skills.update(self.loaded)

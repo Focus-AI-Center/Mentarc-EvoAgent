@@ -118,8 +118,8 @@ workers/task_<parent-and-task-hash>/<attempt-id>/
 `workspace_file` reads, lists and writes UTF-8 text directly through the storage
 backend. Worker writes through this tool are confined to their supplied output
 directory; main-agent instances of the tool are read-only. Writes accept up to
-1 MiB; reads expose up to 20,000 characters with a truncation flag. Use code
-execution for larger selections, scripts or binary files. The runtime saves the
+1 MiB. Reads expose up to 20,000 characters per page. For reads and listings,
+pass `next_offset` as `offset` to continue. Use code execution for scripts or binary files. The runtime saves the
 complete worker response as `response.md` (reserved for the runtime), or
 `partial-response.md` after interruption, and lists stored files in the receipt.
 File lists contain at most 100 paths; `output_dir` allows listing the remainder.

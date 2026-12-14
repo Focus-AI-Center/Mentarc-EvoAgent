@@ -131,6 +131,14 @@ def _validate_segment(segment: str, *, allow_slash: bool = False) -> None:
             raise ValueError(f"Invalid segment {p!r} in {segment!r}")
 
 
+def is_tool_result_path(path: str) -> bool:
+    if not isinstance(path, str) or not re.fullmatch(
+        r"sessions/(?:[^/\\]+/)+\.tool-results/[a-f0-9]{32}\.txt", path
+    ):
+        return False
+    return all(part not in (".", "..") for part in path.split("/"))
+
+
 class Workspace:
     """Per-user workspace, keys prefixed with ``{user_id}/``."""
 
@@ -523,6 +531,13 @@ class Workspace:
 
     # ── Sessions ─────────────────────────────────────────────────────────
 
+    @staticmethod
+    def tool_result_path(session_id: str, key: str) -> str:
+        _validate_segment(session_id, allow_slash=True)
+        _validate_segment(key)
+        directory = session_id.replace("\\", "/")
+        return f"sessions/{directory}/.tool-results/{key}.txt"
+
     def history_load(self, session_id: str) -> dict | None:
         return self._read_json(self._key("sessions", f"{session_id}.json"))
 
@@ -533,6 +548,11 @@ class Workspace:
         key = self._key("sessions", f"{session_id}.json")
         if not self._exists(key):
             return False
+        # A nested session can share this prefix. Remove only direct result files.
+        prefix = self._key("sessions", session_id.replace("\\", "/"), ".tool-results") + "/"
+        for result in self._list(prefix):
+            if re.fullmatch(r"[a-f0-9]{32}\.txt", result.removeprefix(prefix)):
+                self._delete(result)
         self._delete(key)
         return True
 
@@ -541,7 +561,7 @@ class Workspace:
         prefix = f"{self.user_id}/sessions/"
         for k in self._list(prefix):
             tail = k[len(prefix) :]
-            if not tail.endswith(".json") or "/" in tail:
+            if not tail.endswith(".json"):
                 continue
             data = self._read_json(k)
             if not isinstance(data, dict):
@@ -568,7 +588,7 @@ class Workspace:
         keys = self._list(prefix)
         if keys:
             self._delete(prefix)
-        return len(keys)
+        return sum(key.endswith(".json") for key in keys)
 
     # ── Skills bulk ──────────────────────────────────────────────────────
 
@@ -745,6 +765,11 @@ class Workspace:
             "user_id": self.user_id,
             "prompts": prompts,
             "agents": self.agent_get_all(),
+            "tool_result_files": {
+                path: text
+                for path in self.file_list("sessions")
+                if is_tool_result_path(path) and (text := self.file_read(path)) is not None
+            },
             "worker_files": {
                 path: base64.b64encode(data).decode("ascii")
                 for path in self.file_list("workers")
@@ -766,6 +791,10 @@ class Workspace:
         for name, content in (snapshot.get("agents") or {}).items():
             if isinstance(name, str) and isinstance(content, str):
                 self.agent_set(name, content)
+        for path, text in (snapshot.get("tool_result_files") or {}).items():
+            if not is_tool_result_path(path):
+                raise ValueError("Invalid stored tool result path")
+            self.file_write(path, text)
         for path, encoded in (snapshot.get("worker_files") or {}).items():
             if not path.startswith("workers/"):
                 raise ValueError("Worker snapshot files must be under workers/.")

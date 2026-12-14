@@ -345,3 +345,43 @@ async def test_configured_child_skill_mounts_tools_and_history_is_saved_before_e
     from utils.skill_history import skill_loads
 
     assert len(list(skill_loads(saved["conversation"]))) == 1
+
+
+@pytest.mark.asyncio
+async def test_retained_guide_keeps_tools_and_dedup_then_next_turn_revokes_them(runtime):
+    agent = Agent(name="worker", tools=convert_tools(runtime.tools))
+    catalog = await configure_agent_tools(agent)
+    await runtime.mounter.bind(agent, catalog)
+    guide = await runtime.tool(SkillParams(action="get", name="workflow"))
+    comp = HistoryCompressor(
+        max_history_tokens=1000,
+        keep_skill_tokens=8000,
+        min_messages_to_keep=0,
+        async_client=SimpleNamespace(),
+    )
+    comp.summarize_conversation_segment = AsyncMock(return_value="Progress")
+    comp.compaction_callbacks.append(runtime.mounter.on_context_compacted)
+    facts = {"role": "assistant", "content": "evidence " * 4000}
+    history = [{"role": "user", "content": "task"}, *pair(guide), facts]
+    retained = await comp.compress_history(history)
+    assert retained is not history
+    assert "business" in await visible(agent)
+    assert runtime.tool._got_skills == {"workflow"}
+    assert retained[0]["skill_reloads"] == []
+    assert "ORIGINAL_GUIDE" not in str(comp.summarize_conversation_segment.await_args)
+    reference = await runtime.tool(SkillParams(action="get_ref", name="workflow", ref_filename="rules.md"))
+    assert "ORIGINAL_GUIDE" not in reference and "EXACT_REFERENCE" in reference
+    comp.keep_skill_tokens = 20000
+    retained = await comp.compress_history(
+        retained
+        + [
+            {"role": "user", "content": "use the rules"},
+            *pair(reference, action="get_ref", call_id="ref"),
+            facts,
+        ]
+    )
+    assert "business" in await visible(agent)
+    assert "EXACT_REFERENCE" in str(retained) and "ORIGINAL_GUIDE" in str(retained)
+    final = await comp.compress_history(retained + [{"role": "user", "content": "next"}, facts])
+    assert not loaded_skill_names(final) and not runtime.tool._got_skills
+    assert "business" not in await visible(agent)

@@ -170,8 +170,9 @@ class ToolSearchCatalog:
             await self.discover()
         self._skill_active.update(name for name in self._originals if _name_key(name) in keys)
 
-    def unmount_skill_tools(self, owned_names: set[str]) -> None:
-        self._skill_active.clear()
+    def unmount_skill_tools(self, owned_names: set[str], retained=()) -> None:
+        keys = {_name_key(name) for name in retained}
+        self._skill_active = {name for name in self._skill_active if _name_key(name) in keys}
         for name in owned_names:
             self._originals.pop(name, None)
             self._active.discard(name)

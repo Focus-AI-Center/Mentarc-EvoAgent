@@ -65,7 +65,7 @@ The framework materialises the design philosophy of **Harness Engineering**: the
 | Agent definitions and delegation | Resolve user Workspace `agents/` definitions before defaults. Direct sessions can address the user; delegated children receive internal-audience system instructions and return results to the main agent. Task IDs preserve separate child threads. | [Agent coordination](docs/agent-coordination.md) |
 | Background workers | Run request-local parallel tasks with independent contexts and inherited configured capabilities. Workers write files; the main agent collects, reads and verifies them before delivery. Concurrency, deadlines and cancellation are bounded. | [Workers](docs/workers.md) |
 | Tool Search and MCP | Load exact names or rank capabilities locally with BM25F. Apply per-search/cumulative schema budgets and role policies to configured plugin and MCP tools. | [Tool Search](docs/tool-search.md), [MCP](docs/mcp.md) |
-| Context compression and recovery | Summarize within history budgets, retain deterministic task/resource recovery pointers, and unload original Skill guides together with their dynamic tool grants for later reload. | [Context compression](docs/context-compression.md) |
+| Context compression and recovery | Size history by model, save large tool results to Workspace, and retain current guides and task references within budget. | [Context compression](docs/context-compression.md) |
 | History and interruption handling | Save completed tool facts and partial responses when a stream closes or is cancelled, subject to storage success. Outstanding effects remain unconfirmed; history saving does not provide a durable job queue. | [Runtime components](docs/runtime-components.md#interruption-lifecycle) |
 | On-demand review and skill changes | A requested session review can update profile/memory and prepare skill candidates. Agent-proposed create/update/patch changes require user confirmation, support reference files, and keep a previous version for undo when replacing existing content. | [Skill extraction](docs/skill-extraction.md) |
 | Cloud Workspace and execution runtime | Store durable state in LocalFS or MinIO. Ordinary text tools use the storage SDK directly; computation uses host subprocesses in LOCAL mode or a reusable session Docker container in MINIO mode. | [Cloud Agent](docs/cloud-agent.md) |
@@ -125,8 +125,8 @@ Direct `/api/sub-agent/{type}/chat` sessions retain user-facing replies,
 questions and skill proposals; invocation context determines the audience.
 
 Loaded skills grant their required tools to the loading agent. Context
-compression unloads skill guides and their tool grants together, allowing exact
-instructions to be reloaded before execution. See the
+compression keeps current guides within budget and releases the grants of
+unloaded guides. The agent can reload their original instructions. See the
 [agent coordination guide](docs/agent-coordination.md) for task identity,
 automatic handoff, receipt fields, compression behavior and offline tests.
 

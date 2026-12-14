@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 
 from agents.items import ToolCallItem, ToolCallOutputItem
 
+from core.runtime.compaction_progress import progress_event
 from utils.tool_results import tool_observation
 
 
@@ -48,10 +49,14 @@ def _attach_delivery_events(history, tools):
             message["delivery_events"] = tool.deliveries[receipt["delivery_id"]]
 
 
-async def _stream_sdk_events(result, tools: list, *, observer=None) -> AsyncGenerator[dict, None]:
+async def _stream_sdk_events(
+    result, tools: list, *, observer=None, compressor=None
+) -> AsyncGenerator[dict, None]:
     """Multiplex SDK output and live child events without invocation buffers."""
     queue = asyncio.Queue()
     done = object()
+    if compressor is not None:
+        compressor.event_sink = lambda key, committed: queue.put_nowait(progress_event(key, committed))
     bindings = [(tool, tool.event_sink) for tool in tools if hasattr(tool, "event_sink")]
     for tool, _ in bindings:
         tool.event_sink = queue.put
@@ -64,16 +69,33 @@ async def _stream_sdk_events(result, tools: list, *, observer=None) -> AsyncGene
             await queue.put(done)
 
     producer = asyncio.create_task(pump())
+    # In Agents SDK 0.2 a failure while resolving tools can finish the run
+    # without putting a terminal event on the SDK queue. Wake our consumer
+    # on errors only, leaving normal completion to drain all queued frames.
+    runner = getattr(result, "_run_impl_task", None)
+
+    def notify_failure(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            queue.put_nowait(error)
+
+    if runner is not None:
+        runner.add_done_callback(notify_failure)
     try:
         while (event := await queue.get()) is not done:
+            if isinstance(event, BaseException):
+                raise event
             yield event
         await producer
     finally:
+        if runner is not None:
+            runner.remove_done_callback(notify_failure)
         if hasattr(result, "cancel") and not getattr(result, "is_complete", False):
             result.cancel()
         if not producer.done():
             producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)
+        if compressor is not None:
+            compressor.event_sink = None
         for tool, previous in bindings:
             tool.event_sink = previous
 
@@ -138,7 +160,10 @@ async def _map_sdk_events(result, *, observer=None) -> AsyncGenerator[dict, None
                     tc_id = getattr(raw_ri, "call_id", "") or ""
                 tc_name = _call_id_to_name.get(tc_id, "")
                 output_str = str(item.output) if item.output else ""
-                observation = tool_observation(output_str)
+                if hasattr(item.output, "display") and hasattr(item.output, "observation"):
+                    output_str, observation = item.output.display, item.output.observation
+                else:
+                    observation = tool_observation(output_str)
 
                 # Detect html_render
                 if tc_name == "html_render" and not observation["is_error"]:

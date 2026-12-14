@@ -1,3 +1,4 @@
+import json
 import os
 
 from dotenv import load_dotenv
@@ -28,13 +29,40 @@ LLM_RETRY_DELAY = float(os.getenv("LLM_RETRY_DELAY", "2.0"))
 ENABLE_METRICS = os.getenv("ENABLE_METRICS", "true").lower() == "true"
 MAX_STEPS = int(os.getenv("MAX_STEPS", "100"))
 MAX_HISTORY_TOKENS = int(os.getenv("MAX_HISTORY_TOKENS", "128000"))
-COMPRESSION_THRESHOLD = float(os.getenv("COMPRESSION_THRESHOLD", "0.5"))
+CONTEXT_WINDOW_MODE = os.getenv("CONTEXT_WINDOW_MODE", "auto").lower()
+MODEL_CONTEXT_WINDOWS = json.loads(os.getenv("MODEL_CONTEXT_WINDOWS", "{}"))
+CONTEXT_SAFETY_TOKENS = int(os.getenv("CONTEXT_SAFETY_TOKENS", "8000"))
+COMPRESSION_THRESHOLD = float(os.getenv("COMPRESSION_THRESHOLD", "0.8"))
+COMPRESSION_TARGET_RATIO = float(os.getenv("COMPRESSION_TARGET_RATIO", "0.3"))
+HOT_TAIL_RATIO = float(os.getenv("HOT_TAIL_RATIO", "0.1"))
+SKILL_BODY_CLEAR_RATIO = float(os.getenv("SKILL_BODY_CLEAR_RATIO", "0.5"))
+COMPACTION_KEEP_SKILL_TOKENS = int(os.getenv("COMPACTION_KEEP_SKILL_TOKENS", "80000"))
+COMPRESSION_MIN_SECONDS = float(os.getenv("COMPRESSION_MIN_SECONDS", "45"))
+TOOL_RESULT_STORAGE_ENABLED = os.getenv("TOOL_RESULT_STORAGE_ENABLED", "true").lower() == "true"
+TOOL_RESULT_MAX_INLINE_BYTES = int(os.getenv("TOOL_RESULT_MAX_INLINE_BYTES", "24000"))
+if TOOL_RESULT_MAX_INLINE_BYTES < 2048:
+    raise ValueError("TOOL_RESULT_MAX_INLINE_BYTES must be at least 2048")
+if CONTEXT_WINDOW_MODE not in ("auto", "fixed") or not isinstance(MODEL_CONTEXT_WINDOWS, dict):
+    raise ValueError("Invalid context window mode or model window mapping")
+if not (
+    0 < COMPRESSION_THRESHOLD <= 1
+    and 0 < COMPRESSION_TARGET_RATIO < 1
+    and 0 <= HOT_TAIL_RATIO <= 1
+    and 0 <= SKILL_BODY_CLEAR_RATIO <= 1
+):
+    raise ValueError("Invalid context budget ratios")
+if min(COMPACTION_KEEP_SKILL_TOKENS, CONTEXT_SAFETY_TOKENS, COMPRESSION_MIN_SECONDS) < 0:
+    raise ValueError("Context budgets must be non-negative")
 COMPRESSION_LEVEL = os.getenv("COMPRESSION_LEVEL", "moderate")
 COMPRESSION_MODEL = os.getenv("COMPRESSION_MODEL", "gpt-5.4-mini")
 MIN_MESSAGES_TO_KEEP = int(os.getenv("MIN_MESSAGES_TO_KEEP", "10"))
 MAX_HOT_TAIL_MESSAGES = int(os.getenv("MAX_HOT_TAIL_MESSAGES", os.getenv("MIN_MESSAGES_TO_KEEP", "4")))
-COMPRESSION_HOT_TAIL_TOKENS = int(os.getenv("COMPRESSION_HOT_TAIL_TOKENS", "6000"))
-COMPRESSION_MAX_INPUT_TOKENS = int(os.getenv("COMPRESSION_MAX_INPUT_TOKENS", "32000"))
+COMPRESSION_HOT_TAIL_TOKENS = (
+    int(os.environ["COMPRESSION_HOT_TAIL_TOKENS"]) if os.getenv("COMPRESSION_HOT_TAIL_TOKENS") else None
+)
+COMPRESSION_MAX_INPUT_TOKENS = (
+    int(os.environ["COMPRESSION_MAX_INPUT_TOKENS"]) if os.getenv("COMPRESSION_MAX_INPUT_TOKENS") else None
+)
 COMPRESSION_OUTPUT_TOKENS = int(os.getenv("COMPRESSION_OUTPUT_TOKENS", "8000"))
 COMPRESSION_TIMEOUT_SECONDS = float(os.getenv("COMPRESSION_TIMEOUT_SECONDS", "120"))
 COMPRESSION_ASSET_INDEX_CHARS = int(os.getenv("COMPRESSION_ASSET_INDEX_CHARS", "12000"))

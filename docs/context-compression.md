@@ -20,17 +20,61 @@ responses and usage remain available. Tools are neither re-executed nor emitted
 again. Persistence uses the compacted base plus subsequent SDK items; the main
 and child entrypoints share the same adapter.
 
-`MAX_HISTORY_TOKENS * COMPRESSION_THRESHOLD` is the history watermark. Counting
-uses actual Unicode text without JSON ASCII escaping and treats literal
-token-like strings as ordinary text. Display-only replay metadata is excluded.
-This is a history budget, not a measurement of system instructions, tool schemas
-or a guarantee that every provider's model window will fit.
+## Model and history budgets
+
+The main agent and child agents use the selected request or profile model.
+In automatic mode, `utils/context_budget.py` resolves its window from a local
+table or a configured alias. Only recognized base names and dated snapshots
+inherit published limits. Configure a smaller value if a gateway limits requests.
+
+```text
+available = model window - estimated instructions and schemas - 16000 output - safety margin
+summary trigger = available * COMPRESSION_THRESHOLD
+turn-start cleanup trigger = summary trigger * SKILL_BODY_CLEAR_RATIO
+summary target = available * COMPRESSION_TARGET_RATIO
+```
+
+With a 400,000-token window and 16,000 estimated tokens of instructions and
+tools, the default history budget is 360,000 tokens. At turn start, 144,000
+tokens triggers cheap cleanup. A tool step waits until 288,000. Both paths
+remove duplicate guides and guides older than the last two user messages,
+then recount. Only history still at or above 288,000 needs a model summary.
+The 108,000 target budgets the retained messages, current guides and final
+summary. Protected recovery records, the latest request, and framing can push
+the result above this soft target. A successful replacement must shrink history.
+
+At turn start both the main agent and child agents use the SDK's enabled
+tool definitions and instructions. Deferred tools count only after activation.
+The SDK refreshes this estimate before each inference. The tokenizer uses
+Unicode text and excludes replay metadata. These are estimates and cannot
+guarantee provider acceptance. Fixed mode and unknown models use
+`MAX_HISTORY_TOKENS` as a history budget. For the previous 64,000 trigger, set
+`CONTEXT_WINDOW_MODE=fixed`, `MAX_HISTORY_TOKENS=128000` and `COMPRESSION_THRESHOLD=0.5`.
+
+## Oversized tool results
+
+For SDK tools with `workspace_file` available, the runtime saves oversized UTF-8
+text to `sessions/<session-id>/.tool-results/<id>.txt` on the user's configured
+Workspace backend. Model input and saved history contain a bounded head/tail
+preview, outcome, path and recovery hint. The event channel still uses the
+original display preview and artifact information. The full text can be read
+with `workspace_file(action="read", path=..., offset=0)`. Continue with
+`next_offset` for subsequent pages. Listing the directory also supports paging.
+Nested session IDs such as `team/thread` use the same path components for
+history and result files. Snapshots include both. Deleting a session removes
+only its own stored results.
+
+On a failed write the receipt has `stored_complete=false` and no usable path.
+Only the preview is available. Guides, workspace reads, tool discovery, HTML
+delivery, questions, tasks, schedules and delegation protocols stay inline.
+Storage is independent of the history compression level. Set
+`TOOL_RESULT_STORAGE_ENABLED=false` to disable it.
 
 ## Summary fidelity and input budgets
 
-The summary model receives complete chronological text, including tool names
-and arguments. User messages and large tool results are not reduced to fixed
-character prefixes or placeholders before summarization. Previous summaries are
+The summary model receives the chronological model-visible transcript,
+including tool names, arguments and any stored-result receipts. Original
+guides stay out of the summary prompt. Previous summaries are
 marked as historical data, and their recovery index follows a separate
 deterministic path instead of being recursively copied into prose.
 
@@ -52,7 +96,19 @@ Only a normally completed response containing one nonempty, closed
 responses are rejected. Optional analysis blocks are removed and never saved;
 reasoning-only output cannot substitute for a summary.
 
+The summary model has a separate window. Automatic sizing reserves the
+completion budget and safety margin. For an unknown summary model the default
+input limit is 32,000. An explicit input limit can further reduce a known window.
+
 ## Recent messages and tool pairs
+
+When the newest user message falls outside the raw tail, code appends a
+verification copy to the summary. Inputs above 4,000 characters retain the
+first 3,000 and last 1,000. Repeated compression carries only the most recent
+copy. The next summary request includes that excerpt once as historical user
+data, so a short follow-up still has the earlier constraints available. Answer
+excerpts include the saved question identity. Pasted XML alone does not mark
+a user message as a runtime summary.
 
 Moderate compression retains up to the configured recent-message target, within
 a separate tail token budget. A parallel tool group can increase the message
@@ -61,7 +117,7 @@ it moves into the summarized prefix instead of retaining an unbounded current
 user turn or truncating individual tool results. Incomplete tool-call groups are
 folded into the summarized prefix. Aggressive compression retains no raw tail.
 
-Light compression does not call the summary model: it unloads reloadable skill
+Light compression skips the summary model. It unloads reloadable skill
 documents and removes JSON formatting whitespace while preserving literal
 numbers and string values. Large plain-text results remain intact. It can
 therefore save less space than moderate or aggressive compression.
@@ -76,6 +132,9 @@ typed resource references across compression:
 - Pending question identities and answer routes follow a deterministic path.
   Answered questions are removed, including when an old waiting receipt remains
   in a summary. Questions that cannot fit the recovery budget prevent compression.
+- The latest `todo_manager` snapshot in the folded prefix is saved as structured
+  metadata. Main and child agents prefer any newer snapshot in the raw tail,
+  including an empty list. This metadata is excluded from the model input.
 - Skill pointers contain the skill name and, when relevant, its reference path.
   They instruct the agent to reload originals and do not establish that a guide
   is currently loaded.
@@ -85,54 +144,78 @@ typed resource references across compression:
 - Uploads and source URLs remain distinct from output files. URL values are
   copied from the original records rather than reconstructed by the summary.
 
-The index has a character budget and at most 100 selected resource references.
-It fits complete entries, never sliced URLs. The newest explicit result and
-latest upload receive fallback protection; other results, uploads and sources
-are selected deterministically by type and recency. Older optional references
-can be evicted. Selected records retain chronological order in metadata so a
-second compression cannot reverse recency or resurrect discarded entries.
-
-If required task/skill references or a protected URL cannot fit, compression
-keeps the original history. This bounded deterministic selection does not
-implement model-based reference ranking or archive discarded raw tool output.
+The index holds up to 100 complete references. Code protects the latest three
+explicit results, latest upload group and latest stored tool path. Mentioning
+or fetching an old URL leaves upload and result order unchanged. When
+optional references fit the prompt budget, the final summary request asks for
+a `<retained_refs>` array of candidate IDs. Code resolves IDs to exact original
+values. Missing selection uses the deterministic ranking. An invalid selection
+or insufficient space for a protected or selected reference cancels replacement.
+Older optional records can be evicted. Metadata keeps chronological order.
 
 ## Skill lifecycle and failure handling
 
-Original skill and reference documents are replaced by reload instructions
-before any summary call. After actual replacement, the existing mounter removes
-skill-introduced tools, revokes skill-specific grants and clears guide-loading
-deduplication. The SDK then computes a fresh schema list. Resident tools and
-independent search grants retain their own lifecycles.
+Moderate compression keeps the latest turn's original guide pairs within a
+separate budget. Main documents have priority over references. Within each
+group newer loads have priority. A current reference can retain its original
+main guide from a prior turn. The same priority applies when unloading a large
+guide alone frees enough space to skip the summary call.
+The mounter keeps tools required by surviving guides and releases the other
+skill grants. Unloaded documents can be retrieved using their reload pointers.
+Resident tools and independent search grants have separate lifecycles.
 
 After compression, a newly reloaded guide can temporarily exceed the soft
-watermark while remaining below `MAX_HISTORY_TOKENS`. If the new SDK calls only
+watermark while remaining below the resolved history budget. If the new SDK calls only
 reload guides, the next model request is allowed to use them. This prevents a
 load/unload loop. Guides exceeding the full configured history budget still
 require smaller main documents and on-demand references.
 
-One timeout covers all fragment and merge requests. Request failure, invalid
+One timeout covers all fragment and merge requests. The time available is
+also limited by the child timeout or, once a worker has been dispatched,
+the main worker registry's reply deadline. A standalone main run has no worker deadline.
+Below the minimum remaining time the summary is skipped. A real model attempt
+emits one transient `context_compaction` SSE row (codes 4 and 5), excluded
+from tool counts. Code 6 for main, child and automatic handoff turns includes
+`context_tokens`, `history_budget_tokens`,
+`compression_threshold_tokens`, `compression_target_tokens`, `compression_count`
+and `compression_saved_tokens`. Request failure, invalid
 output, timeout, an unfit recovery index, or a summary that is not smaller keeps
 the original history and does not unload tools. Failed expensive compression
 attempts are not retried on every tool step within the same compressor instance;
 a new request can try again. User cancellation propagates rather than becoming
 an accepted summary. Successful guide-only unloading can avoid a model call.
 
-These safeguards retain data on failure; they do not guarantee that the original
-history will fit the next model request or recover execution after a restart.
+For a known model in automatic mode the compressor checks the complete candidate
+against the available budget before changing history, counters or tool grants.
+If the input still exceeds the budget, the SDK stops before inference and reports
+the token counts. The stream adapter also observes failures of the SDK background
+task during tool discovery, when the SDK can leave its event queue open.
+The saved history remains available for a retry. Fixed mode and unknown models
+use the configured fallback as a compression threshold basis only.
 
 ## Configuration
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `MAX_HISTORY_TOKENS` | 128000 | Configured history budget |
-| `COMPRESSION_THRESHOLD` | 0.5 | Watermark fraction |
+| `CONTEXT_WINDOW_MODE` | auto | Model-based sizing or fixed history budget |
+| `MODEL_CONTEXT_WINDOWS` | {} | JSON map from model IDs to window sizes |
+| `MAX_HISTORY_TOKENS` | 128000 | Fallback or fixed history budget |
+| `CONTEXT_SAFETY_TOKENS` | 8000 | Headroom for known model windows |
+| `COMPRESSION_THRESHOLD` | 0.8 | Trigger as a fraction of available history |
+| `COMPRESSION_TARGET_RATIO` | 0.3 | Soft target after a summary |
 | `COMPRESSION_LEVEL` | moderate | none, light, moderate or aggressive |
-| `MAX_HOT_TAIL_MESSAGES` | 4 | Recent-message target; zero disables the tail |
-| `COMPRESSION_HOT_TAIL_TOKENS` | 6000 | Tail token budget |
-| `COMPRESSION_MAX_INPUT_TOKENS` | 32000 | Summary request input, including instructions |
+| `SKILL_BODY_CLEAR_RATIO` | 0.5 | Earlier cleanup as a fraction of the trigger, zero disables early cleanup |
+| `COMPACTION_KEEP_SKILL_TOKENS` | 80000 | Maximum retained skill tokens, zero disables retention |
+| `MAX_HOT_TAIL_MESSAGES` | 4 | Recent-message target, zero disables the tail |
+| `HOT_TAIL_RATIO` | 0.1 | Fraction available for ordinary recent messages |
+| `COMPRESSION_HOT_TAIL_TOKENS` | unset | Absolute override for the tail ratio |
+| `COMPRESSION_MAX_INPUT_TOKENS` | unset | Optional cap on the complete summary request input |
 | `COMPRESSION_OUTPUT_TOKENS` | 8000 | Per-summary completion budget |
 | `COMPRESSION_TIMEOUT_SECONDS` | 120 | Shared compression deadline |
+| `COMPRESSION_MIN_SECONDS` | 45 | Minimum remaining turn time to begin a summary |
 | `COMPRESSION_ASSET_INDEX_CHARS` | 12000 | Recovery index character budget |
+| `TOOL_RESULT_STORAGE_ENABLED` | true | Save oversized tool text to Workspace |
+| `TOOL_RESULT_MAX_INLINE_BYTES` | 24000 | Inline text limit in UTF-8 bytes |
 
 `MIN_MESSAGES_TO_KEEP` remains a legacy fallback when `MAX_HOT_TAIL_MESSAGES` is
 unset. `COMPRESSION_MODEL` selects the summary model; configure input and output
@@ -142,9 +225,10 @@ budgets for that model's actual limits. Compression is separate from the durable
 ## Offline verification
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p asyncio \
+PYTHON_DOTENV_DISABLED=1 MINIO_ENDPOINT="" OPENAI_API_KEY=offline-test \
+  OPENAI_AGENTS_DISABLE_TRACING=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p asyncio \
   tests/unit/test_history_compression.py tests/unit/test_sdk_compaction.py \
-  tests/unit/test_skill_tool_lifecycle.py -q
+  tests/unit/test_skill_tool_lifecycle.py tests/unit/test_context_migration.py -q
 ```
 
 The tests verify complete input coverage, Unicode/token handling, malformed and

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from core.agent_compat import BaseTool
 from core.agent_registry import agent_catalog
 from core.delegation import TASK_ID_PATTERN, new_task_id, task_session_base
+from core.runtime.compaction_progress import PROGRESS_NAME
 from core.runtime.delegation_context import render_delegation_context
 from utils.tool_results import tool_observation
 from utils.usage import current_usage
@@ -144,7 +145,7 @@ class WorkerTool(BaseTool):
                         data = json.loads(event.get("content") or "{}")
                     except (ValueError, TypeError):
                         continue
-                    if not isinstance(data, dict):
+                    if not isinstance(data, dict) or data.get("name") == PROGRESS_NAME:
                         continue
                     if event["code"] == 4:
                         job.progress = "Using " + str(data.get("name", "tool"))

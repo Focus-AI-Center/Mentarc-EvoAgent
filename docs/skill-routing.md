@@ -62,8 +62,8 @@ the child. See [workers](workers.md).
 ## Compaction and persistence
 
 Original skill documents and their dynamic tool grants share one lifecycle.
-Compression replaces guide bodies with reload pointers and unloads the
-associated grants. Loading the guide again restores them. Resident tools and
+Moderate compression keeps current guides within budget. Discarded guides
+receive reload pointers and release their associated grants. Loading the guide again restores them. Resident tools and
 independent searches retain their own grants. A prose summary alone does not
 establish that a guide is loaded.
 
