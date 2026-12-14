@@ -709,7 +709,7 @@ async def test_an_sdk_run_can_be_closed_before_its_event_stream_is_entered():
 
     model = ScriptedModel(lambda *args: [final_message("Must not run")])
     agent = CompactingAgent(name="unentered", instructions="Offline", model=model)
-    session = SDKRunSession(agent, SimpleNamespace(should_compress=lambda history: False), [], [])
+    session = SDKRunSession(agent, SimpleNamespace(compression_size=lambda history: 0), [], [])
     session.start(Runner.run_streamed, agent, input="Task", max_turns=2)
     session.close()
     await asyncio.sleep(0)

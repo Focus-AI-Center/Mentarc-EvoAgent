@@ -41,10 +41,7 @@ def summary_input_limit(model, output_tokens):
     return min(limit, available) if available is not None else limit
 
 
-def history_budget(model, instructions, tools, output_tokens=MODEL_OUTPUT_TOKENS):
-    window = model_window(model) if settings.CONTEXT_WINDOW_MODE == "auto" else None
-    if not window:
-        return settings.MAX_HISTORY_TOKENS
+def request_overhead(instructions, tools):
     # The runtime passes the SDK's enabled schemas, including ToolSearch itself.
     schemas = []
     for tool in tools:
@@ -59,9 +56,16 @@ def history_budget(model, instructions, tools, output_tokens=MODEL_OUTPUT_TOKENS
                 "strict": getattr(tool, "strict_json_schema", False),
             }
         )
-    overhead = count_tokens(instructions or "") + count_tokens(
+    return count_tokens(instructions or "") + count_tokens(
         json.dumps(schemas, ensure_ascii=False, default=str)
     )
+
+
+def history_budget(model, instructions, tools, output_tokens=MODEL_OUTPUT_TOKENS):
+    window = model_window(model) if settings.CONTEXT_WINDOW_MODE == "auto" else None
+    if not window:
+        return settings.MAX_HISTORY_TOKENS
+    overhead = request_overhead(instructions, tools)
     available = window - overhead - output_tokens - settings.CONTEXT_SAFETY_TOKENS
     if available <= 0:
         raise ContextBudgetError("No room for history after reserving instructions, tools and output")

@@ -615,12 +615,12 @@ class EvoAgent:
         # 2. Compress history if needed (before skill injection)
         self._turn_agent = await self._create_sdk_agent()
         try:
-            await configure_initial_budget(self._turn_agent, self._compressor)
+            fork = await configure_initial_budget(self._turn_agent, self._compressor)
         except ContextBudgetError as exc:
             yield {"code": 0, "content": str(exc)}
             yield {"code": 3, "content": "stream_end"}
             return
-        async with aclosing(compact_at_turn_start(self._compressor, self.history)) as rows:
+        async with aclosing(compact_at_turn_start(self._compressor, self.history, fork)) as rows:
             async for row in rows:
                 if isinstance(row, list):
                     self.history = row

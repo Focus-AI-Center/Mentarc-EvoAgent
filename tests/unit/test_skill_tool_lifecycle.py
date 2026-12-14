@@ -237,9 +237,10 @@ async def test_combined_reference_reloads_once_across_folds_with_path_alias(runt
     assert final[-1] == reloaded[-1]
     assert "EXACT_REFERENCE" not in str(final[:-1])
     assert runtime.mounter.loaded == {"workflow"}
-    # Cheap cleanup before a summary also removes a duplicate embedded body.
-    comp.max_history_tokens = comp.calculate_history_tokens(history + reloaded) * 2
-    cleaned = await comp.compress_history(history + reloaded, turn_start=True)
+    # The folded guide must not include the superseded reference.
+    comp.max_history_tokens = comp.calculate_history_tokens(history + reloaded)
+    cleaned = await comp.compress_history(history + reloaded)
+    assert cleaned[0]["content"].startswith("<summary>")
     assert "ORIGINAL_GUIDE" in cleaned[2]["content"] and "EXACT_REFERENCE" not in cleaned[2]["content"]
     assert "Reference unloaded." not in str(cleaned)
     assert cleaned[-1] == reloaded[-1]

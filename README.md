@@ -134,9 +134,11 @@ unloaded guides. The agent can reload their original instructions. See the
 automatic handoff, receipt fields, compression behavior and offline tests.
 
 The [context compression guide](docs/context-compression.md) describes complete
-transcript summarization and recovery. By default, if history still uses at least
-80% of its available budget after cleanup (`COMPRESSION_THRESHOLD=0.8`),
-compression aims for 30% of that budget (`COMPRESSION_TARGET_RATIO=0.3`).
+summarization and recovery. Turn start and tool steps share the same 80% trigger
+(`COMPRESSION_THRESHOLD=0.8`) and 30% target (`COMPRESSION_TARGET_RATIO=0.3`).
+When a summary is needed, the agent appends a private summary request to the
+original model input to enable prefix cache reuse. The fallback model
+(`COMPRESSION_MODEL`) handles oversized inputs and failed summary attempts.
 
 Main and child agents compose the same [runtime components](docs/runtime-components.md).
 The [runtime contracts](docs/runtime-contracts.md) describe question/answer routing,

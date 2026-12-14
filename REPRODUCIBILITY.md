@@ -18,7 +18,7 @@ Create a `.env` file with:
 OPENAI_API_KEY=your_key
 OPENAI_API_BASE=https://api.openai.com/v1     # or an OpenAI-compatible endpoint
 MODEL=gpt-5.2                                  # backbone under test
-COMPRESSION_MODEL=gpt-5.4-mini                 # used by history compressor
+COMPRESSION_MODEL=gpt-5.4-mini                 # fallback summary model
 EMBEDDING_MODEL=text-embedding-3-small
 ```
 

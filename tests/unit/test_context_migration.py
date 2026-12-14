@@ -13,7 +13,7 @@ from agents.run_context import RunContextWrapper
 from configs import settings
 from core.agent import EvoAgent
 from core.agent_compat import convert_tools
-from core.context_compaction import CompactingAgent, SDKContextCompaction
+from core.context_compaction import CompactingAgent, SDKContextCompaction, configure_initial_budget
 from core.plugins.todo_manager import TodoManagerParams, TodoManagerTool, restore_todos
 from core.plugins.workspace_files import WorkspaceFileTool, WorkspaceReadParams
 from core.runtime.compaction_progress import compact_at_turn_start
@@ -425,25 +425,29 @@ async def test_source_mentions_do_not_reorder_uploads_or_generated_results():
     }
 
 
-async def test_early_cleanup_is_turn_only_and_bypasses_the_model():
+async def test_turn_start_preserves_cached_history_below_summary_threshold():
     comp = compressor()
     history = [user("old"), *pair(guide()), user("last"), user("now")]
     comp.max_history_tokens = comp.calculate_history_tokens(history) * 2
-    assert comp.should_compress(history, turn_start=True)
-    assert not comp.should_compress(history)
+    assert not comp.compression_size(history)
     rows = [item async for item in compact_at_turn_start(comp, history)]
-    assert len(rows) == 1 and rows[0][2]["skill_unloaded"]
+    assert len(rows) == 1 and rows[0] is history
     assert "EXACT_GUIDE" in history[2]["content"]
     comp._llm_client.chat.completions.create.assert_not_awaited()
 
 
-async def test_early_cleanup_counts_auto_loaded_guides_with_their_user():
+async def test_threshold_summary_sees_auto_loaded_guide_before_replacement():
     comp = compressor()
     history = [*pair(guide(), call_id="skill_autoload_1"), user("first"), user("second")]
     comp.max_history_tokens = comp.calculate_history_tokens(history) * 2
-    assert await comp.compress_history(history, turn_start=True) is history
-    third = await comp.compress_history(history + [user("third")], turn_start=True)
-    assert third[1]["skill_unloaded"]
+    assert await comp.compress_history(history) is history
+    comp.max_history_tokens = comp.calculate_history_tokens(history)
+    fork = AsyncMock(return_value="<summary>Finished the workflow.</summary>")
+    original = history + [user("third")]
+    third = await comp.compress_history(original, fork=fork)
+    assert fork.await_args.args[0] is original
+    assert "EXACT_GUIDE" in original[1]["content"] and "EXACT_GUIDE" not in str(third)
+    assert "Finished the workflow." in third[0]["content"]
     comp._llm_client.chat.completions.create.assert_not_awaited()
 
 
@@ -457,14 +461,18 @@ async def test_user_xml_does_not_hide_instructions_or_uploads():
     assert comp._render_message_for_summary(msg) == "user: " + text
 
 
-async def test_clearing_crosses_below_watermark_without_summary():
-    comp = compressor()
+async def test_failed_summary_preserves_even_removable_old_guides():
+    comp = compressor(AsyncMock(return_value=response("invalid")))
     comp.max_history_tokens = 900
     history = [user("old"), *pair(guide()), user("last"), user("now")]
-    assert comp.should_compress(history)
-    compressed = await comp.compress_history(history)
-    assert compressed[2]["skill_unloaded"] and not comp.should_compress(compressed)
-    comp._llm_client.chat.completions.create.assert_not_awaited()
+    fork = AsyncMock(return_value="invalid")
+    callback = Mock()
+    comp.compaction_callbacks.append(callback)
+    result = await comp.compress_history(history, fork=fork)
+    assert result is history and "EXACT_GUIDE" in history[2]["content"]
+    fork.assert_awaited_once()
+    comp._llm_client.chat.completions.create.assert_awaited_once()
+    callback.assert_not_called()
 
 
 @pytest.mark.parametrize("tail", [0, 2])
@@ -687,7 +695,7 @@ async def test_timeout_respects_reply_deadline_without_dropping_guides(monkeypat
     result = await asyncio.wait_for(comp.compress_history(history), timeout=2)
     assert result is history and started.is_set()
     assert loaded_skill_names(result) == ["workflow"]
-    assert not comp.should_compress(history)
+    assert not comp.compression_size(history)
 
 
 async def test_storage_can_be_disabled_or_excluded_by_protocol(tmp_path, monkeypatch):
@@ -709,3 +717,34 @@ async def test_invalid_summary_does_not_replace_history_and_closes_progress():
     assert original is history and start["code"] == 4 and end["code"] == 5
     assert "retained" in json.loads(end["content"])["result"]
     assert not comp.compression_count
+
+
+@pytest.mark.parametrize("mode", ["fork", "tool_call", "invalid", "too_large"])
+async def test_turn_start_fork_preserves_original_guides_and_falls_back_once(mode):
+    history = [user("old"), *pair(guide()), user("last"), *large_history(), *large_history(), user("now")]
+    original = json.dumps(history)
+    comp = compressor(compression_threshold=0.5)
+    comp.max_history_tokens = comp.calculate_history_tokens(history) + (0 if mode == "too_large" else 1500)
+    comp.min_messages_to_keep = 1
+    huge = HugeTool()
+
+    def script(turn, tools, input):
+        if mode == "tool_call":
+            return [call("huge", "never-execute")]
+        return [final_message("invalid" if mode == "invalid" else "<summary>Fork succeeded.</summary>")]
+
+    model = ScriptedModel(script)
+    model.get_response = AsyncMock(wraps=model.get_response)
+    agent = CompactingAgent(name="worker", instructions="stable", model=model, tools=convert_tools([huge]))
+    fork = await configure_initial_budget(agent, comp)
+    start, end, final = [row async for row in compact_at_turn_start(comp, history, fork)]
+    assert (start["code"], end["code"]) == (4, 5)
+    assert json.dumps(history) == original and huge.calls == 0
+    assert final[-1] == user("now") and "EXACT_GUIDE" not in str(final)
+    assert model.turn == int(mode != "too_large")
+    if model.turn:
+        items = model.get_response.await_args.kwargs["input"]
+        assert items[:-1] == _history_to_sdk_input(history)
+        assert "last 1 messages" in items[-1]["content"]
+    assert comp._llm_client.chat.completions.create.await_count == int(mode != "fork")
+    assert ("Fork succeeded" in str(final)) == (mode == "fork")

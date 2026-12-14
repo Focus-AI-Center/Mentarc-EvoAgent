@@ -62,7 +62,7 @@ def loaded_skill_names(history):
 
 
 def unload_skill_documents(history, *, keep=None):
-    """Replace original guides before any truncation or LLM summarization."""
+    """Project guide replacements without mutating the original history."""
     keep = keep or {}
     loads = {id(message): args for message, args in skill_loads(history)}
     result = []
@@ -127,38 +127,6 @@ def _turn_start(history, user_index):
     return user_index
 
 
-def clear_old_guides(history):
-    """Replace old/duplicate guides without splitting any tool transaction."""
-    users = [i for i, msg in enumerate(history) if msg.get("role") == "user"]
-    start = _turn_start(history, users[-2]) if len(users) >= 2 else 0
-    recent = {id(m) for m in history[start:]}
-    loads = list(skill_loads(history))
-    latest = {_guide_key(m, a): m for m, a in loads}
-    keep = {id(m): m for m in latest.values() if id(m) in recent}
-    for (name, ref), message in latest.items():
-        if ref and id(message) in keep:
-            main = latest.get((name, None))
-            if main is None:
-                del keep[id(message)]
-            else:
-                keep[id(main)] = main
-    # A later get_ref supersedes the embedded copy, even during cheap cleanup.
-    newer_refs = set()
-    for message, args in reversed(loads):
-        if id(message) not in keep or args["action"] != "get_ref":
-            continue
-        key = args["name"], args["ref_filename"]
-        if key in newer_refs and has_main_guide(message, args["name"]):
-            guide = _main_without_reference(message, args)
-            if guide.get("skill_reference_unloaded"):
-                # The standalone result now carries its own reload state.
-                body = guide["content"].removesuffix("\n\n" + _reference_hint(*key))
-                keep[id(message)] = dict(guide, content=body)
-        if not message.get("skill_reference_unloaded"):
-            newer_refs.add(key)
-    return unload_skill_documents(history, keep=keep)
-
-
 def retain_current_guides(history, cut, budget, count):
     """Keep whole guide pairs, preferring main documents and newer loads.
 
@@ -198,8 +166,16 @@ def retain_current_guides(history, cut, budget, count):
         if ref is not None and name not in main:
             continue
         identity = id(history[index])
+        # A later get_ref owns the reference and its reload state. Never restore
+        # an older embedded copy just because it costs less than the hint.
+        filename = loads[identity].get("ref_filename")
+        newer = candidates.get((name, filename)) if ref is None and filename else None
+        superseded = newer and newer[0] > index
+        if superseded and pair[1].get("skill_reference_unloaded"):
+            body = pair[1]["content"].removesuffix("\n\n" + _reference_hint(name, filename))
+            pair = [pair[0], dict(pair[1], content=body)]
         size = count(pair)
-        if size > budget and ref is None and pair[1] is not history[index]:
+        if size > budget and ref is None and pair[1] is not history[index] and not superseded:
             # A very short reference can cost less than the reload hint.
             pair = [pair[0], history[index]]
             size = count(pair)

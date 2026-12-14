@@ -30,15 +30,14 @@ inherit published limits. Configure a smaller value if a gateway limits requests
 ```text
 available = model window - estimated instructions and schemas - 16000 output - safety margin
 summary trigger = available * COMPRESSION_THRESHOLD
-turn-start cleanup trigger = summary trigger * SKILL_BODY_CLEAR_RATIO
 summary target = available * COMPRESSION_TARGET_RATIO
 ```
 
 With a 400,000-token window and 16,000 estimated tokens of instructions and
-tools, the default history budget is 360,000 tokens. At turn start, 144,000
-tokens triggers cheap cleanup. A tool step waits until 288,000. Both paths
-remove duplicate guides and guides older than the last two user messages,
-then recount. Only history still at or above 288,000 needs a model summary.
+tools, the default history budget is 360,000 tokens. Both turn start and tool
+steps leave history untouched below 288,000 tokens. At the threshold the
+compressor plans the replacement on a copy. If older messages need a summary,
+the original guides remain in the fork input until the summary succeeds.
 The 108,000 target budgets the retained messages, current guides and final
 summary. Protected recovery records, the latest request, and framing can push
 the result above this soft target. A successful replacement must shrink history.
@@ -73,7 +72,22 @@ Storage is independent of the history compression level. Set
 
 ## Summary fidelity and input budgets
 
-The summary model receives the chronological model-visible transcript,
+By default, the agent calls its current model directly with the same instructions
+and enabled tool definitions. It appends a summary request to the original SDK
+input, including guide bodies. Within a run it uses live SDK items. At turn
+start it reconstructs input from saved history. The prompt marks the recent
+messages to be retained separately. Tool choice is disabled and no tool executor
+runs. The extra instruction never enters the main conversation.
+
+This allows prefix cache reuse when the provider has a matching entry. Changed
+tools, instructions or reconstructed messages can reduce hits. A cache miss alone
+does not trigger another request. Compression usage includes provider-reported
+cached input tokens.
+
+If the fork exceeds the input budget, fails or produces an invalid response,
+the standalone path uses the remaining shared deadline.
+
+The standalone model receives the chronological model-visible transcript,
 including tool names, arguments and any stored-result receipts. Original
 guides stay out of the summary prompt. Previous summaries are
 marked as historical data, and their recovery index follows a separate
@@ -97,7 +111,7 @@ Only a normally completed response containing one nonempty, closed
 responses are rejected. Optional analysis blocks are removed and never saved;
 reasoning-only output cannot substitute for a summary.
 
-The summary model has a separate window. Automatic sizing reserves the
+The standalone model has a separate window. Automatic sizing reserves the
 completion budget and safety margin. For an unknown summary model the default
 input limit is 32,000. An explicit input limit can further reduce a known window.
 
@@ -171,8 +185,9 @@ group newer loads have priority. A current reference can retain its original
 main guide from a prior turn. When a first `get_ref` returns both documents,
 the compressor budgets them separately within the same call. If only the main
 guide fits, the result retains that guide and a reference reload hint. A later
-load of the same reference removes the obsolete hint. The same priority applies when unloading a large guide alone frees enough space
-to skip the summary call.
+load of the same reference removes the obsolete hint. If all messages fit
+in the recent tail after projecting out guide bodies, there is no older
+history to summarize. The compressor applies the guide budget directly.
 The mounter keeps tools required by surviving guides and releases the other
 skill grants. Unloaded documents can be retrieved using their reload pointers.
 Resident tools and independent search grants have separate lifecycles.
@@ -217,7 +232,6 @@ use the configured fallback as a compression threshold basis only.
 | `COMPRESSION_THRESHOLD` | 0.8 | Trigger as a fraction of available history |
 | `COMPRESSION_TARGET_RATIO` | 0.3 | Soft target after a summary |
 | `COMPRESSION_LEVEL` | moderate | none, light, moderate or aggressive |
-| `SKILL_BODY_CLEAR_RATIO` | 0.5 | Earlier cleanup as a fraction of the trigger, zero disables early cleanup |
 | `COMPACTION_KEEP_SKILL_TOKENS` | 80000 | Maximum retained skill tokens, zero disables retention |
 | `MAX_HOT_TAIL_MESSAGES` | 4 | Recent-message target, zero disables the tail |
 | `HOT_TAIL_RATIO` | 0.1 | Fraction available for ordinary recent messages |
@@ -231,8 +245,8 @@ use the configured fallback as a compression threshold basis only.
 | `TOOL_RESULT_MAX_INLINE_BYTES` | 24000 | Inline text limit in UTF-8 bytes |
 
 `MIN_MESSAGES_TO_KEEP` remains a legacy fallback when `MAX_HOT_TAIL_MESSAGES` is
-unset. `COMPRESSION_MODEL` selects the summary model; configure input and output
-budgets for that model's actual limits. Compression is separate from the durable
+unset. `COMPRESSION_MODEL` selects the fallback model. The optional input cap and
+completion budget apply to both summary paths. Compression is separate from the durable
 `MEMORY.md` index and its registered files.
 
 ## Offline verification

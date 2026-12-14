@@ -17,14 +17,15 @@ def progress_event(row_id, committed):
     return {"code": code, "content": json.dumps(row)}
 
 
-async def compact_at_turn_start(compressor, history):
+async def compact_at_turn_start(compressor, history, fork=None):
     """Stream progress while the SDK event channel is not yet running."""
-    if not compressor.should_compress(history, turn_start=True):
+    used = compressor.compression_size(history)
+    if not used:
         yield history
         return
     queue = asyncio.Queue()
     compressor.event_sink = lambda key, result: queue.put_nowait(progress_event(key, result))
-    task = asyncio.create_task(compressor.compress_history(history, turn_start=True))
+    task = asyncio.create_task(compressor.compress_history(history, fork=fork, used=used))
     task.add_done_callback(lambda _: queue.put_nowait(None))
     try:
         while (event := await queue.get()) is not None:

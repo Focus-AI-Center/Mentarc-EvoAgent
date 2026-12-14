@@ -37,7 +37,6 @@ CONTEXT_SAFETY_TOKENS = int(os.getenv("CONTEXT_SAFETY_TOKENS", "8000"))
 COMPRESSION_THRESHOLD = float(os.getenv("COMPRESSION_THRESHOLD", "0.8"))
 COMPRESSION_TARGET_RATIO = float(os.getenv("COMPRESSION_TARGET_RATIO", "0.3"))
 HOT_TAIL_RATIO = float(os.getenv("HOT_TAIL_RATIO", "0.1"))
-SKILL_BODY_CLEAR_RATIO = float(os.getenv("SKILL_BODY_CLEAR_RATIO", "0.5"))
 COMPACTION_KEEP_SKILL_TOKENS = int(os.getenv("COMPACTION_KEEP_SKILL_TOKENS", "80000"))
 COMPRESSION_MIN_SECONDS = float(os.getenv("COMPRESSION_MIN_SECONDS", "45"))
 TOOL_RESULT_STORAGE_ENABLED = os.getenv("TOOL_RESULT_STORAGE_ENABLED", "true").lower() == "true"
@@ -46,12 +45,7 @@ if TOOL_RESULT_MAX_INLINE_BYTES < 2048:
     raise ValueError("TOOL_RESULT_MAX_INLINE_BYTES must be at least 2048")
 if CONTEXT_WINDOW_MODE not in ("auto", "fixed") or not isinstance(MODEL_CONTEXT_WINDOWS, dict):
     raise ValueError("Invalid context window mode or model window mapping")
-if not (
-    0 < COMPRESSION_THRESHOLD <= 1
-    and 0 < COMPRESSION_TARGET_RATIO < 1
-    and 0 <= HOT_TAIL_RATIO <= 1
-    and 0 <= SKILL_BODY_CLEAR_RATIO <= 1
-):
+if not (0 < COMPRESSION_THRESHOLD <= 1 and 0 < COMPRESSION_TARGET_RATIO < 1 and 0 <= HOT_TAIL_RATIO <= 1):
     raise ValueError("Invalid context budget ratios")
 if min(COMPACTION_KEEP_SKILL_TOKENS, CONTEXT_SAFETY_TOKENS, COMPRESSION_MIN_SECONDS) < 0:
     raise ValueError("Context budgets must be non-negative")

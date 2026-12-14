@@ -192,12 +192,16 @@ async def test_reloaded_guide_can_be_used_above_soft_watermark(tmp_path, monkeyp
         min_messages_to_keep=0,
         async_client=SimpleNamespace(),
     )
-    comp.summarize_conversation_segment = AsyncMock(return_value="Reload large-guide to continue.")
+    comp.summarize_conversation_segment = AsyncMock()
     mounter = SkillToolMounter([skill], user_id="alice", session_id="thread", workspace=workspace)
     comp.compaction_callbacks.append(mounter.on_context_compacted)
 
     def script(turn, tools, input):
-        if turn <= 2:
+        if turn == 2:
+            assert "Do not call tools" in input[-1]["content"]
+            assert "EXACT_GUIDE" in json.dumps(input)
+            return [final_message("<summary>Reload large-guide to continue.</summary>")]
+        if turn in (1, 3):
             return [call("skill", f"load-{turn}", {"action": "get", "name": "large-guide"})]
         assert "EXACT_GUIDE" in json.dumps(input)
         return [final_message("The guide remained available for execution.")]
@@ -208,6 +212,7 @@ async def test_reloaded_guide_can_be_used_above_soft_watermark(tmp_path, monkeyp
     controller.bind(result)
     _ = [event async for event in _stream_sdk_events(result, [skill])]
     assert comp.compression_count == 1
+    comp.summarize_conversation_segment.assert_not_awaited()
     assert result.final_output == "The guide remained available for execution."
 
 
@@ -266,3 +271,46 @@ async def test_real_agent_entrypoints_persist_compacted_history(tmp_path, monkey
     assert saved["conversation"][0]["content"].startswith("<summary>")
     assert saved["conversation"][-1]["content"] == "Final result delivered."
     assert "LATE_EVIDENCE" not in json.dumps(saved)
+
+
+@pytest.mark.asyncio
+async def test_fork_keeps_live_sdk_prefix_and_never_runs_tools():
+    huge = HugeTool()
+    comp = HistoryCompressor(
+        max_history_tokens=12000,
+        compression_threshold=0.6,
+        min_messages_to_keep=0,
+        async_client=SimpleNamespace(),
+    )
+    requests = []
+
+    def script(turn, tools, input):
+        requests.append(input)
+        if turn == 1:
+            return [call("huge", "original")]
+        if turn == 2:
+            return [final_message("<summary>Completed the requested action.</summary>")]
+        return [final_message()]
+
+    model = ScriptedModel(script)
+    model.get_response = AsyncMock(wraps=model.get_response)
+    agent = CompactingAgent(name="worker", instructions="stable", model=model, tools=convert_tools([huge]))
+    history = [{"role": "user", "content": "one action"}]
+    controller = SDKContextCompaction(agent, comp, history, [huge])
+    result = Runner.run_streamed(
+        agent, input=_history_to_sdk_input(history), run_config=RunConfig(tracing_disabled=True)
+    )
+    controller.bind(result)
+    _ = [event async for event in _stream_sdk_events(result, [huge])]
+    assert huge.calls == comp.compression_count == 1
+    assert len(requests) == 3
+    fork = model.get_response.await_args.kwargs
+    assert fork["system_instructions"] == "stable"
+    assert [tool.name for tool in fork["tools"]] == ["huge"]
+    assert fork["model_settings"].tool_choice == "none"
+    assert requests[1][0] == history[0]
+    assert requests[1][1]["call_id"] == requests[1][2]["call_id"] == "original"
+    assert "LATE_EVIDENCE" in requests[1][2]["output"]
+    assert "Do not call tools" in requests[1][-1]["content"]
+    assert "Completed the requested action" in str(requests[2])
+    assert "Do not call tools" not in str(controller.snapshot())

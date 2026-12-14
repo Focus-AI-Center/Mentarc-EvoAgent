@@ -388,13 +388,13 @@ class SubAgentRunner:
         compressor.compaction_callbacks.append(mounter.on_context_compacted)
         compressor.deadline = t_start + self.config.timeout
         try:
-            await configure_initial_budget(agent, compressor)
+            fork = await configure_initial_budget(agent, compressor)
         except ContextBudgetError as exc:
             self.run_status, self.failure = "failed", str(exc)
             yield {"code": 0, "content": self.failure}
             yield {"code": 3, "content": "stream_end"}
             return
-        async with aclosing(compact_at_turn_start(compressor, history)) as rows:
+        async with aclosing(compact_at_turn_start(compressor, history, fork)) as rows:
             async for row in rows:
                 if isinstance(row, list):
                     history = row
