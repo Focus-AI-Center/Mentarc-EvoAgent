@@ -19,14 +19,15 @@ from core.agent_compat import BaseTool
 from core.agent_registry import agent_catalog
 from core.delegation import TASK_ID_PATTERN, new_task_id, run_delegation, task_session_base
 from core.runtime.delegation_context import render_delegation_context
+from core.skills import skill_from_md
+from core.skills.catalog import render_catalog, render_guide
 from core.skills.manager import SkillManager
 from core.skills.proposals import ProposalError, proposal_event
 from core.skills.proposals import stage as stage_proposal
-from utils.context_assets import memory_index_notice, skill_location_context
+from utils.context_assets import memory_index_notice
 from utils.logger import logger
 from utils.memory_index import MEMORY_TYPES, MemoryIndexEntry, parse_memory_index
 from utils.skill_references import normalize_reference_path
-from utils.tool_names import normalize_tool_references
 from utils.usage import current_usage
 from utils.workspace import Workspace
 from utils.ws_call import ws_call
@@ -189,6 +190,8 @@ class SkillParams(BaseModel):
             "propose (suggest a new skill or a change; nothing is written until the user confirms)"
         )
     )
+    query: str = Field(default="", description="For list: search the full catalog by keyword.")
+    offset: int = Field(default=0, ge=0, description="For list: continue from the returned offset.")
     name: str = Field(default="", description="Skill name; optional for list and required for other actions")
     ref_filename: str = Field(
         default="",
@@ -265,7 +268,7 @@ class SkillTool(BaseTool):
     async def __call__(self, params: SkillParams) -> str:
         try:
             if params.action == "list":
-                return self._action_list(params.name)
+                return await asyncio.to_thread(self._action_list, params.name, params.query, params.offset)
             elif params.action == "get":
                 return await self._action_get(params.name)
             elif params.action == "get_ref":
@@ -278,31 +281,14 @@ class SkillTool(BaseTool):
             logger.error(f"skill {params.action} failed: {e}")
             return f"Operation failed: {str(e)}"
 
-    def _action_list(self, parent: str = "") -> str:
-        all_skills = self._skill_manager.get_all_skills(self._user_id)
-        if not all_skills:
-            return "No confirmed skills available."
-
+    def _action_list(self, parent="", query="", offset=0):
+        skills = self._skill_manager.get_all_skills(self._user_id, include_references=False)
         if parent:
             prefix = parent.rstrip("/") + "/"
-            children = {
-                k: v for k, v in all_skills.items() if k.startswith(prefix) and "/" not in k[len(prefix) :]
-            }
-            if not children:
-                return f"Skill '{parent}' has no child skills."
-            lines = [f"- **{s.name}**: {s.description}" for s in children.values()]
-            return f"'{parent}' child skills ({len(children)}):\n" + "\n".join(lines)
-
-        top_level = {k: v for k, v in all_skills.items() if "/" not in k}
-        if not top_level:
-            return "No confirmed skills available."
-        lines = []
-        for s in top_level.values():
-            triggers = ", ".join(s.triggers) if s.triggers else "none"
-            lines.append(
-                f"- **{s.name}** (v{s.version}, used {s.usage_count} times): {s.description} [Triggers: {triggers}]"
-            )
-        return f"Confirmed skills ({len(top_level)}):\n" + "\n".join(lines)
+            skills = {k: v for k, v in skills.items() if k.startswith(prefix) and "/" not in k[len(prefix) :]}
+        elif not query.strip():
+            skills = {k: v for k, v in skills.items() if "/" not in k}
+        return render_catalog(skills.values(), query, listing=True, offset=offset)
 
     async def _action_get(self, name: str) -> str:
         if not name:
@@ -313,15 +299,11 @@ class SkillTool(BaseTool):
         raw = await ws_call(self._ws, "skill_get", name)
         if not raw:
             return f"Skill '{name}' does not exist."
-        raw = normalize_tool_references(raw)
-
-        result = f"Skill document `{name}/SKILL.md`:\n\n```markdown\n{raw}\n```"
-        result += f"\n\n{skill_location_context(name)}"
-        refs = await ws_call(self._ws, "skill_refs_get", name)
-        if refs:
-            result += f"\n\nAvailable references ({len(refs)}):"
-            for filename, content in refs.items():
-                result += f"\n- `{filename}` ({len(content)} characters) → skill(action='get_ref', name='{name}', ref_filename='{filename}')"
+        skill = skill_from_md(raw, fallback_name=name)
+        if skill.status != "confirmed":
+            return f"Skill '{name}' is unavailable."
+        refs = await ws_call(self._ws, "skill_ref_names", name)
+        result = render_guide(skill, refs)
         if self._on_loaded:
             await self._on_loaded(name, raw)
         self._got_skills.add(name)
@@ -330,18 +312,17 @@ class SkillTool(BaseTool):
     async def _action_get_ref(self, name: str, ref_filename: str) -> str:
         if not name or not ref_filename:
             return "Provide a skill name and reference path."
-        refs = await ws_call(self._ws, "skill_refs_get", name)
-        normalized = normalize_reference_path(ref_filename)
-        ref_filename = normalized if normalized in refs else ref_filename
-        if ref_filename not in refs:
-            return f"Reference file '{ref_filename}' is not present in skill '{name}'."
+        ref_filename = normalize_reference_path(ref_filename)
+        content = await ws_call(self._ws, "skill_ref_get", name, ref_filename)
+        if content is None:
+            return f"Reference file '{ref_filename}' is not present in skill '{name}' or is not UTF-8 text."
         guide = ""
         if name not in self._got_skills:
             guide = await self._action_get(name)
             if name not in self._got_skills:
                 return guide
             guide += "\n\n"
-        return guide + f"`skills/{name}/references/{ref_filename}`:\n\n```\n{refs[ref_filename]}\n```"
+        return guide + f"`skills/{name}/references/{ref_filename}`:\n\n```\n{content}\n```"
 
     async def _action_propose(self, params: SkillParams) -> str:
         supplied = params.model_fields_set
@@ -1276,6 +1257,7 @@ class SubAgentTool(BaseTool):
                     skills = await asyncio.to_thread(
                         SkillManager(self._workspace).get_all_skills,
                         self._user_id,
+                        include_references=False,
                     )
                     candidates = [
                         candidate

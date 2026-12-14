@@ -45,9 +45,9 @@ python cli.py --user demo          # or: evoagent-cli --user demo
 | `core/sub_agent.py` | `SubAgentRunner` — loads `configs/agents/*.md` into SDK `Agent`. |
 | `core/runtime/` | Shared SDK execution, history conversion, event streams and session persistence. |
 | `core/tool_search.py` | Exact-name loading, BM25F capability search and schema budgets for main agents and sub-agents. |
-| `core/skills/` | Keyword/embedding pre-matching, main-model fallback, skill management and proposal confirmation. |
+| `core/skills/` | Keyword matching, optional embeddings, on-demand loading, manual proposals and automatic extraction. |
 | `core/plugins/` | External tools (web_search, fetch_url, execute_code, ...) + internal tools (update_user_profile, memory, skill, sub_agent, parent_history). |
-| `configs/prompts/` | SOUL.md / USER.md / MEMORY.md / SESSION_UPDATE.md / SKILL_EXTRACT.md / SKILL_MATCH.md templates. |
+| `configs/prompts/` | Prompt templates including SKILL_EXTRACT.md for manual review and AUTO_SKILL_EXTRACT.md for background extraction. |
 | `configs/skills/` | Built-in skills, each in `{name}/SKILL.md` + optional `references/`. |
 | `configs/agents/` | Sub-agent configs, each a single `.md` with YAML frontmatter. |
 | `utils/workspace.py` | Per-user Workspace shared by LocalFS and MinIO storage. |
@@ -137,8 +137,9 @@ Put supporting material in `configs/skills/your-skill/references/*.md`. The agen
 Extracted multi-file skills are proposed with `skill(action="propose")` and a `references`
 mapping from paths relative to `references/` to full file contents. Keep the main
 instructions concise and describe when each reference should be read. The UI
-previews all files before one confirmation saves the bundle; agents cannot save a
-skill themselves. See [Skill extraction](docs/skill-extraction.md).
+previews all files before one confirmation saves the bundle.
+[Automatic extraction](docs/skill-extraction.md#automatic-extraction) can create
+a skill or patch an extracted skill without confirmation. It cannot write references.
 
 Write script and asset paths relative to the skill directory. For example,
 `scripts/run.py` belongs under `configs/skills/your-skill/scripts/`; after workspace

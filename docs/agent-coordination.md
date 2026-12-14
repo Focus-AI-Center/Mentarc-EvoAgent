@@ -131,7 +131,7 @@ recovery after a process restart. See [runtime components](runtime-components.md
 One `SkillToolMounter` serves each main or child agent. It handles matched skills,
 configured child skills, explicit `skill(get)` and history restoration:
 
-1. Load the original guide and grant its `required_tools` to the loading agent.
+1. Load the original guide. Extracted skills use tool search. Other skills grant their allowed `required_tools`.
 2. Initialize missing plugin instances with the current user, session and
    workspace. Configured MCP requirements use the existing MCP catalog.
 3. Update SDK tool visibility for the next model step. Search and ordinary tool

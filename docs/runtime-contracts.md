@@ -113,9 +113,11 @@ Provider model names are retained when available.
 
 Metrics expose `usage`, `usage_by_model` and `usage_by_category`: request counts,
 input/output/total tokens, cached input tokens and reasoning tokens when the
-provider reports them. Main, child, compression, embedding, skill-matching and
-vision calls have separate categories. Standalone session reviews use a separate
-scope and report their own usage.
+provider reports them. Main, child, compression, embedding and vision calls have
+separate categories. Tool Search records Decisions calls under `tool_search_decisions`.
+Standalone session reviews report their own usage. Background skill extraction
+logs screening (`skill_gate`) and full extraction (`skill_extraction`) in a
+separate scope, outside chat metrics.
 
 `context_tokens` is the current history estimate; the old `tokens` field remains
 as a compatibility estimate. Neither measures billed usage. Missing provider

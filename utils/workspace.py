@@ -288,7 +288,13 @@ class Workspace:
         The callback may run more than once. This protects one prompt at a time;
         changes spanning several prompt files are not a transaction.
         """
-        key = self._key("prompts", f"{name}.md")
+        return self._update_text(self._key("prompts", f"{name}.md"), transform)
+
+    def update_skill(self, name: str, transform: Callable[[str], str]) -> str:
+        """Apply a pure transform to the latest skill, retrying competing writes."""
+        return self._update_text(self._key("skills", name, "SKILL.md"), transform)
+
+    def _update_text(self, key: str, transform: Callable[[str], str]) -> str:
         for attempt in range(64):
             try:
                 raw, etag = self._backend.read_text_with_etag_sync(key)
@@ -354,6 +360,10 @@ class Workspace:
     def skill_set(self, name: str, value: str) -> None:
         self._write_text(self._key("skills", name, "SKILL.md"), value)
 
+    def skill_create(self, name: str, value: str) -> None:
+        """A background extraction must never overwrite a concurrent creation."""
+        self._backend.write_text_sync(self._key("skills", name, "SKILL.md"), value, if_match=IF_MATCH_ABSENT)
+
     def skill_get(self, name: str) -> str | None:
         key = self._key("skills", name, "SKILL.md")
         if not self._exists(key):
@@ -363,7 +373,15 @@ class Workspace:
         except KeyNotFoundError:
             return None
 
-    def skill_patch(self, name: str, old_string: str, new_string: str, ref_filename: str = "") -> None:
+    def skill_patch(
+        self,
+        name: str,
+        old_string: str,
+        new_string: str,
+        ref_filename: str = "",
+        *,
+        expected: str | None = None,
+    ) -> None:
         """Patch instructions or one text reference with a conditional write.
 
         Match exactly once in the current stored body. Preserve frontmatter and
@@ -381,6 +399,8 @@ class Workspace:
             content, etag = self._backend.read_text_with_etag_sync(key)
         except KeyNotFoundError as err:
             raise ValueError(f"{target} does not exist.") from err
+        if expected is not None and content != expected:
+            raise ValueError(f"{target} changed since extraction.")
         updated = patch_skill_text(content, old_string, new_string, main_document=not ref_filename)
         try:
             self._backend.write_text_sync(key, updated, if_match=etag)
@@ -409,18 +429,23 @@ class Workspace:
         self._delete(prefix)
         return True
 
-    def skill_refs_get(self, name: str) -> dict[str, str]:
-        refs: dict[str, str] = {}
+    def skill_ref_names(self, name: str) -> list[str]:
         prefix = self._key("skills", name, "references") + "/"
-        for k in self._list(prefix):
-            rel = k[len(prefix) :]
-            if not rel:
-                continue
-            try:
-                refs[rel] = self._backend.read_text_sync(k)
-            except (KeyNotFoundError, UnicodeDecodeError):
-                pass
-        return refs
+        return sorted(key[len(prefix) :] for key in self._list(prefix) if key != prefix)
+
+    def skill_ref_get(self, name: str, filename: str) -> str | None:
+        key = self._key("skills", name, "references", filename)
+        try:
+            return self._backend.read_text_sync(key)
+        except (KeyNotFoundError, UnicodeDecodeError):
+            return None
+
+    def skill_refs_get(self, name: str) -> dict[str, str]:
+        return {
+            filename: text
+            for filename in self.skill_ref_names(name)
+            if (text := self.skill_ref_get(name, filename)) is not None
+        }
 
     def skill_resource_set(self, name: str, relative_path: str, data: bytes) -> None:
         """Write an auxiliary file at its original path within the skill directory."""

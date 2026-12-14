@@ -63,7 +63,7 @@ class SkillManager:
         skill.references = dict(wanted)
         return skill
 
-    def get_user_skills(self, user_id: str) -> dict[str, Skill]:
+    def get_user_skills(self, user_id: str, *, include_references: bool = True) -> dict[str, Skill]:
         """Load user-defined/extracted skills from workspace."""
         ws = self._ws(user_id)
         raw_all = ws.skill_get_all()
@@ -72,7 +72,7 @@ class SkillManager:
         for name, raw in raw_all.items():
             try:
                 skill = skill_from_md(raw, fallback_name=name)
-                refs = ws.skill_refs_get(name)
+                refs = ws.skill_refs_get(name) if include_references else {}
                 if refs:
                     skill.references = refs
                 skills[name] = skill
@@ -80,14 +80,16 @@ class SkillManager:
                 logger.warning(f"Failed to parse user skill '{name}': {e}")
         return skills
 
-    def get_all_skills(self, user_id: str, top_level_only: bool = False) -> dict[str, Skill]:
+    def get_all_skills(
+        self, user_id: str, top_level_only: bool = False, *, include_references: bool = True
+    ) -> dict[str, Skill]:
         """Get all confirmed skills for a user.
 
         Args:
             top_level_only: If True, only return top-level skills (no '/' in name).
                            Sub-skills can still be loaded individually via get.
         """
-        skills = self.get_user_skills(user_id)
+        skills = self.get_user_skills(user_id, include_references=include_references)
         confirmed = {k: v for k, v in skills.items() if v.status == "confirmed"}
         if top_level_only:
             return {k: v for k, v in confirmed.items() if "/" not in k}
@@ -142,12 +144,27 @@ class SkillManager:
         return ws.skill_del(skill_name)
 
     def patch_user_skill(
-        self, user_id: str, skill_name: str, old_string: str, new_string: str, ref_filename: str = ""
+        self,
+        user_id: str,
+        skill_name: str,
+        old_string: str,
+        new_string: str,
+        ref_filename: str = "",
+        *,
+        expected: str | None = None,
     ) -> None:
         """Apply one exact text edit; keep the pre-edit version only if the edit succeeds."""
         ws = self._ws(user_id)
         snapshot = self._snapshot(ws, skill_name)
-        ws.skill_patch(skill_name, old_string, new_string, ref_filename)
+        if expected is not None and snapshot and expected != snapshot["skill_md"]:
+            # Usage can change while the reviewer waits for a model response.
+            current = snapshot["skill_md"]
+            ignored = {"usage_count", "updated_at"}
+            if skill_from_md(expected).model_dump(exclude=ignored) == skill_from_md(current).model_dump(
+                exclude=ignored
+            ):
+                expected = current
+        ws.skill_patch(skill_name, old_string, new_string, ref_filename, expected=expected)
         if snapshot is not None:
             ws.skill_prev_set(skill_name, snapshot)
 
@@ -170,11 +187,13 @@ class SkillManager:
 
     def increment_usage(self, user_id: str, skill_name: str) -> None:
         """Increment usage count for a skill."""
-        ws = self._ws(user_id)
-        raw = ws.skill_get(skill_name)
-        if not raw:
-            return
-        skill = skill_from_md(raw, fallback_name=skill_name)
-        skill.usage_count += 1
-        skill.updated_at = datetime.now()
-        ws.skill_set(skill_name, skill_to_md(skill))
+
+        def increment(raw: str) -> str:
+            if not raw:
+                return raw
+            skill = skill_from_md(raw, fallback_name=skill_name)
+            skill.usage_count += 1
+            skill.updated_at = datetime.now()
+            return skill_to_md(skill)
+
+        self._ws(user_id).update_skill(skill_name, increment)

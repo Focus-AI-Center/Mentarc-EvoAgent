@@ -28,6 +28,7 @@ from utils.workspace import Workspace
 
 @pytest.fixture(autouse=True)
 def search_settings(monkeypatch):
+    monkeypatch.setattr(settings, "TOOL_SEARCH_RERANK", "off")
     monkeypatch.setattr(settings, "TOOLSEARCH_ENABLED", True)
     monkeypatch.setattr(settings, "TOOLSEARCH_ALWAYS_LOADED", ("memory", "skill"))
 

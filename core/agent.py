@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from agents import ModelSettings, Runner
 
+from configs import settings
 from configs.prompts import prompts
 from configs.settings import (
     COMPRESSION_LEVEL,
@@ -60,11 +61,12 @@ from core.runtime.sdk_client import _create_async_client, _ensure_sdk_client
 from core.runtime.usage import capture_usage, record_sdk_usage
 from core.runtime.workers import WorkerRegistry
 from core.skills import Skill, skill_to_md
+from core.skills.catalog import render_catalog, render_guide
 from core.skills.manager import SkillManager
 from core.skills.matcher import SkillMatcher
 from core.skills.tool_mounting import SkillToolMounter
 from core.tool_search import configure_agent_tools
-from utils.context_assets import memory_index_context, skill_location_context
+from utils.context_assets import memory_index_context
 from utils.context_budget import MODEL_OUTPUT_TOKENS, ContextBudgetError
 from utils.history_compressor import CompressionUnavailable, HistoryCompressor
 from utils.logger import logger
@@ -129,6 +131,8 @@ class EvoAgent:
             self.plugin_names = [p.strip() for p in DEFAULT_PLUGINS.split(",") if p.strip()]
         self.tools = initialize_plugins(
             self.plugin_names,
+            defer=settings.TOOLSEARCH_ENABLED,
+            initially_loaded=settings.TOOLSEARCH_ALWAYS_LOADED,
             user_id=user_id,
             session_id=session_id,
             workspace=self.workspace,
@@ -223,7 +227,9 @@ class EvoAgent:
             soul_task,
             ws_call(self.workspace, "read_prompt", "USER"),
             ws_call(self.workspace, "read_prompt", "MEMORY"),
-            asyncio.to_thread(self.skill_manager.get_all_skills, self.user_id, top_level_only=True),
+            asyncio.to_thread(
+                self.skill_manager.get_all_skills, self.user_id, top_level_only=True, include_references=False
+            ),
             asyncio.to_thread(agent_catalog, self.workspace),
         )
         self._agent_catalog = agents
@@ -260,13 +266,8 @@ class EvoAgent:
             )
 
         self._preloaded_skills = top_skills
-        if self._preloaded_skills:
-            catalog = "\n".join(
-                f"- **{s.name}**: {s.description} (Triggers: {', '.join(s.triggers)})"
-                for s in self._preloaded_skills.values()
-            )
-            self.system_prompt += f"\n\n## Available skills\n{catalog}"
-
+        query = self.original_input if self.original_input is not None else self._persistence.user_input
+        self.system_prompt += render_catalog(top_skills.values(), query)
         self.system_prompt += "\n\n## Delegation ownership\n" + MAIN_AGENT_DELEGATION_INSTRUCTION
         self.system_prompt += (
             (
@@ -350,8 +351,9 @@ class EvoAgent:
                 # First activation this session: inject into history so instructions
                 # persist across turns (mirroring skill get), with natural
                 # expiry via history compression.
-                self.skill_manager.increment_usage(self.user_id, result.skill.name)
-                self._inject_skill_into_history(result.skill)
+                await asyncio.to_thread(self.skill_manager.increment_usage, self.user_id, result.skill.name)
+                refs = await ws_call(self.workspace, "skill_ref_names", result.skill.name)
+                self._inject_skill_into_history(result.skill, refs)
                 self._skill_injected = True
             await self._skill_tools.on_loaded(result.skill.name, skill_to_md(result.skill))
         return result.skill
@@ -405,25 +407,13 @@ class EvoAgent:
     def _skill_in_history(self, skill_name: str) -> bool:
         """Check if skill instructions already exist in history as a skill tool result.
 
-        Matches the fixed header produced by _format_skill_content() and
+        Matches the fixed header produced by render_guide() and
         SkillTool._action_get(), covering both synthetic injections and
         genuine agent-initiated skill get calls.
         """
         return skill_name in loaded_skill_names(self.history)
 
-    def _format_skill_content(self, skill: "Skill") -> str:
-        """Format skill content matching SkillTool._action_get() output."""
-        result = f"Skill document `{skill.name}/SKILL.md`:\n\n```markdown\n{skill.instructions}\n```"
-        result += f"\n\n{skill_location_context(skill.name)}"
-        if skill.required_tools:
-            result += f"\n\nRequired tools (required_tools): {', '.join(skill.required_tools)}"
-        if skill.references:
-            result += f"\n\nAvailable references ({len(skill.references)}):"
-            for filename, content in skill.references.items():
-                result += f"\n- `{filename}` ({len(content)}characters) → skill(action='get_ref', name='{skill.name}', ref_filename='{filename}')"
-        return result
-
-    def _inject_skill_into_history(self, skill: "Skill") -> None:
+    def _inject_skill_into_history(self, skill: "Skill", refs: list[str]) -> None:
         """Append a synthetic skill get call+result to history.
 
         Appended after existing history so it appears between prior conversation
@@ -450,7 +440,7 @@ class EvoAgent:
                 },
                 {
                     "role": "tool",
-                    "content": self._format_skill_content(skill),
+                    "content": render_guide(skill, refs),
                     "name": "skill",
                     "tool_call_id": synthetic_id,
                 },
@@ -574,6 +564,7 @@ class EvoAgent:
                     self._persistence.loaded(lambda: self.history)
         for event in self._workers.pending_progress():
             yield event
+        self.turn_completed = not asked
 
     @capture_usage
     @persist_on_interrupt
@@ -586,6 +577,7 @@ class EvoAgent:
         """
         t_start = time.monotonic()
 
+        self.turn_completed = False
         self._workers = WorkerRegistry(self.workspace, self.session_id)
         self._compressor.deadline = lambda: self._workers.reply_deadline if self._workers.jobs else None
         self._turn_agent = None

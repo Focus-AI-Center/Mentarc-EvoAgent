@@ -50,8 +50,8 @@ reference does not require an extra sandbox invocation. See
 
 EvoAgent is an evolvable LLM-agent framework with a cloud workspace and an on-demand execution runtime, built around two coordinated loops:
 
-- An **online execution loop** that runs user turns through keyword/embedding pre-matching and main-model fallback, injects matched skills into the ReAct context, and compresses long histories on the fly.
-- An **offline evolution loop** that reviews completed sessions, updates the user profile and long-term memory, extracts candidate new skills, and tracks skill usage metadata.
+- The **online execution loop** loads skills and tools on demand, runs tasks and compresses long histories within the model’s context budget.
+- The **offline evolution loop** learns reusable skills from eligible HTTP chat turns. Users can also request a review to update their profile and memory and propose skill changes.
 
 The framework materialises the design philosophy of **Harness Engineering**: the reliability of an agent system is determined not only by the backbone model but also by the constraints, workflows, and feedback mechanisms around it. Concretely, the agent is organised as a harness of four components (reasoning, context engineering, tools and state), and the offline loop writes only the user's persistent state: profile, memory and skills. In a real-world foreign-trade deployment, integrating GPT-5.2 with EvoAgent improves a five-dimension LLM-as-Judge evaluation by ~28% on average over the same backbone model invoked directly with only the final query (Section 4.1; one run on proprietary data, so the figure is for reference only, see Section 4.4).
 
@@ -59,14 +59,15 @@ The framework materialises the design philosophy of **Harness Engineering**: the
 
 | Mechanism | Current behavior | Details |
 |---|---|---|
-| Online execution and skill routing | Load the current user/session state, try keyword and embedding pre-matching, then run the main model and tools through the SDK. Unmatched intent stays with the main model. | [Skill routing](docs/skill-routing.md) |
-| Progressive skill loading | Load original guides and references into context when needed, provide helper execution paths, and grant the guide's required tools under the current agent policy. | [Skill and tool lifecycle](docs/agent-coordination.md#skill-guides-and-tool-grants) |
+| Online execution and skill routing | Load the current user/session state, try keyword triggers, then run the main model and tools through the SDK. Unmatched intent stays with the main model. | [Skill routing](docs/skill-routing.md) |
+| Progressive skill loading | Search a budgeted catalog, load a guide and read individual references when needed. Extracted skills discover tools through `toolsearch`. | [Skill and tool lifecycle](docs/agent-coordination.md#skill-guides-and-tool-grants) |
 | Profile and durable memory | Keep `USER.md`, the `MEMORY.md` index, four typed detail files and registered independent memory files separate; read detail content on demand. | [Memory](docs/memory.md) |
 | Agent definitions and delegation | Resolve user Workspace `agents/` definitions before defaults. Direct sessions can address the user; delegated children receive internal-audience system instructions and return results to the main agent. Task IDs preserve separate child threads. | [Agent coordination](docs/agent-coordination.md) |
 | Background workers | Run request-local parallel tasks with independent contexts and inherited configured capabilities. Workers write files; the main agent collects, reads and verifies them before delivery. Concurrency, deadlines and cancellation are bounded. | [Workers](docs/workers.md) |
-| Tool Search and MCP | Load exact names or rank capabilities locally with BM25F. Apply per-search/cumulative schema budgets and role policies to configured plugin and MCP tools. | [Tool Search](docs/tool-search.md), [MCP](docs/mcp.md) |
+| Tool Search and MCP | Load exact names locally or select capabilities through Decisions with BM25F fallback. Apply per-search/cumulative schema budgets and role policies to configured plugin and MCP tools. | [Tool Search](docs/tool-search.md), [MCP](docs/mcp.md) |
 | Context compression and recovery | Size history by model, save large tool results to Workspace, and retain current guides and task references within budget. | [Context compression](docs/context-compression.md) |
 | History and interruption handling | Save completed tool facts and partial responses when a stream closes or is cancelled, subject to storage success. Outstanding effects remain unconfirmed; history saving does not provide a durable job queue. | [Runtime components](docs/runtime-components.md#interruption-lifecycle) |
+| Automatic skill extraction | After a successful HTTP chat save, a background reviewer can create a personal skill or patch an extracted one without confirmation. | [Automatic extraction](docs/skill-extraction.md#automatic-extraction) |
 | On-demand review and skill changes | A requested session review can update profile/memory and prepare skill candidates. Agent-proposed create/update/patch changes require user confirmation, support reference files, and keep a previous version for undo when replacing existing content. | [Skill extraction](docs/skill-extraction.md) |
 | Cloud Workspace and execution runtime | Store durable state in LocalFS or MinIO. Ordinary text tools use the storage SDK directly; computation uses host subprocesses in LOCAL mode or a reusable session Docker container in MINIO mode. | [Cloud Agent](docs/cloud-agent.md) |
 | Streaming, questions and task progress | Deliver SSE responses, structured questions and per-task activity/file cards. A valid question ends the asking run after its current tool batch; delegated children report gaps to the main agent instead of asking users directly. | [Runtime contracts](docs/runtime-contracts.md) |
@@ -75,8 +76,7 @@ The framework materialises the design philosophy of **Harness Engineering**: the
 The built-in UI also provides browser-local schedule triggers and heuristic skill
 maturity labels. They are not a server scheduler or automatic quality evaluation.
 See the [mechanism index](docs/README.md) for their behavior, logging defaults and
-implementation entry points. Session reviews start on request; ordinary turn
-completion saves history without automatically extracting skills.
+implementation entry points.
 
 ## Architecture
 
@@ -87,17 +87,19 @@ Following Figure 1 of the paper, EvoAgent is organised as a harness of four comp
 | Component | Code entry point |
 |---|---|
 | Reasoning (backbone model and ReAct loop) | `core/agent.py::EvoAgent`; OpenAI Agents SDK (`Runner.run_streamed`) via `core/agent_compat.py`; `core/runtime/` for events, usage and interruption persistence |
-| Context engineering | `core/skills/matcher.py` (keyword/embedding pre-match, then main-model fallback); `utils/context_assets.py` and `utils/context_recovery.py` (what the context exposes and how it is recovered); `core/context_compaction.py` and `utils/history_compressor.py` (compression) |
+| Context engineering | `core/skills/matcher.py` and `core/skills/catalog.py` (pre-matching and catalog selection); `utils/context_assets.py` and `utils/context_recovery.py` (what the context exposes and how it is recovered); `core/context_compaction.py` and `utils/history_compressor.py` (compression) |
 | Tools | `core/plugins/`, `core/mcp/`, `core/tool_search.py`; delegation in `core/delegation.py` and `core/sub_agent.py` |
-| State | Agent state (session history): `core/runtime/history.py`. User state (`USER.md`, `MEMORY.md`, skills): `utils/workspace.py`, `utils/memory_index.py`, `core/skills/manager.py`, `core/skills/proposals.py`, stored through `utils/storage_backend/` |
+| State | Agent state (session history): `core/runtime/history.py`. User state (`USER.md`, `MEMORY.md`, skills): `utils/workspace.py`, `utils/memory_index.py`, `core/skills/manager.py`, `core/skills/proposals.py`, `core/skills/extraction.py`, stored through `utils/storage_backend/` |
 
 The system runs two coordinated loops (Section 3 of the paper):
 
-**Online execution loop** — every user turn loads profile/memory/skills from the per-user workspace, pre-matches the query through keywords and embeddings, leaves unmatched intent to the main model, injects matched `SKILL.md` into the ReAct context, then calls tools via the OpenAI Agents SDK. Long histories are checked for compression before execution and between SDK tool steps; complex turns may hand off to sub-agents.
+**Online execution loop** — For ordinary requests, the agent checks keyword triggers first. Embedding matching is optional (`SKILL_MATCH_EMBEDDING_ENABLED=false` by default). On a miss, the main model can search the catalog with `skill(action="list", query="invoice")` and load a guide with `skill(action="get", name="…")`. The catalog and each list page default to 7,000 tokens (`SKILL_CATALOG_TOKEN_BUDGET`). The SDK checks history before execution and between tool steps.
 
 ![Online Execution Loop](docs/figures/online-loop.svg)
 
-**Offline evolution loop** — users can request a session review through the memory-update button (`SessionUpdater`) or ask the main agent to delegate to `session-reviewer`. Reviews can update the user profile (`USER.md`) and long-term memory (`MEMORY.md` plus registered files or typed detail files) directly, and prepare skill changes: SessionUpdater proposes directly, while a delegated reviewer returns candidates for the main agent to propose. A proposal is staged, shown to the user as a card, and written only after the user confirms it ([skill extraction](docs/skill-extraction.md)). Ordinary session completion saves history and does not automatically start a review; this is deliberate ([why](docs/skill-extraction.md#why-not-extract-automatically)). All writes land in the same workspace and are picked up on the next online turn.
+**Offline evolution loop** — The diagram shows manual review. The Update memory button runs `SessionUpdater` directly. In chat, `session-reviewer` returns candidates to the main agent. Both routes can update profile and memory directly and present skill proposals for confirmation.
+
+[Automatic extraction](docs/skill-extraction.md#automatic-extraction) runs separately after eligible HTTP chat turns. It only writes personal skills. A later turn can discover the change once the background write finishes.
 
 ![Offline Evolution Loop](docs/figures/offline-loop.svg)
 
@@ -124,15 +126,17 @@ read, verify and present. The chat UI shows execution progress and file links.
 Direct `/api/sub-agent/{type}/chat` sessions retain user-facing replies,
 questions and skill proposals; invocation context determines the audience.
 
-Loaded skills grant their required tools to the loading agent. Context
+Built-in and user-defined skills grant allowed `required_tools` when loaded.
+Extracted skills use `toolsearch` even if their metadata lists tools. Context
 compression keeps current guides within budget and releases the grants of
 unloaded guides. The agent can reload their original instructions. See the
 [agent coordination guide](docs/agent-coordination.md) for task identity,
 automatic handoff, receipt fields, compression behavior and offline tests.
 
 The [context compression guide](docs/context-compression.md) describes complete
-transcript summarization within token budgets, bounded recent-message retention,
-exact recovery references, shared deadlines and failure-safe history replacement.
+transcript summarization and recovery. By default, if history still uses at least
+80% of its available budget after cleanup (`COMPRESSION_THRESHOLD=0.8`),
+compression aims for 30% of that budget (`COMPRESSION_TARGET_RATIO=0.3`).
 
 Main and child agents compose the same [runtime components](docs/runtime-components.md).
 The [runtime contracts](docs/runtime-contracts.md) describe question/answer routing,
@@ -150,7 +154,7 @@ not execute the matched tools.
 | Capability | Behavior |
 |---|---|
 | Exact-name loading | `names=[...]` loads only the requested enabled names. Missing names return suggestions without loading substitutes. |
-| BM25F capability search | Local ranking over tool names, descriptions and parameter definitions, without an embedding or reranking-model request. |
+| Capability search | Decisions selects from eligible tool summaries. Large catalogs use BM25F shortlisting. Set `TOOL_SEARCH_RERANK=off` for local-only ranking. |
 | Schema budgets | New search grants are limited to 24,000 characters per search and 64,000 characters cumulatively per SDK run by default. Complete definitions are loaded or explicitly refused. |
 
 ```python
@@ -165,9 +169,15 @@ Use either `names` or `query` in one call. Only results with `loaded=true` recei
 a search grant. Both modes respect existing tool permissions, and each agent
 maintains independent loading state.
 
-The budgets are configurable through environment variables:
+By default a capability query sends the query and candidate names and summaries to
+the configured Decisions endpoint. This may incur model charges. Exact names
+bypass the model. Deferred plugins are instantiated on a successful grant.
+
+Search settings include the following environment variables.
 
 ```dotenv
+TOOL_SEARCH_RERANK=decisions
+TOOL_SEARCH_DECISIONS_MODEL=gpt-6-luna
 TOOLSEARCH_SEARCH_SCHEMA_CHARS=24000
 TOOLSEARCH_ACTIVE_SCHEMA_CHARS=64000
 ```
@@ -297,14 +307,24 @@ not execute a script; `execute_code` must be enabled to run one.
 
 ## Quick Start
 
-Skill extraction supports a concise `SKILL.md` plus reference files for long
+HTTP chat enables **automatic skill extraction** by default. The reviewer can
+write personal skills without confirmation and incur extra model costs. Set
+`AUTO_SKILL_EXTRACTION=false` in `.env` before starting the server to disable
+this route. CLI sessions do not schedule it.
+
+The reviewer normally screens turns via `POST /decisions`
+(`SKILL_EXTRACT_GATE_MODEL=gpt-6-luna`). If screening fails or the user explicitly
+asks to save a method, extraction proceeds with `MODEL`. Tool Search has a
+separate switch. Set `TOOL_SEARCH_RERANK=off` to keep capability search local.
+
+Manual skill review supports a concise `SKILL.md` plus reference files for long
 rules, templates, and examples. Users can inspect every file in the proposal
 card and confirm the bundle once. See [Skill extraction and reference files](docs/skill-extraction.md).
 
 Tool discovery is enabled by default. Resident internal tools, including
 `worker`, `worker_status` and `workspace_file`, are immediately available.
 See [Tool Search and schema budgets](#tool-search-and-schema-budgets) for exact
-loading, local ranking and schema limits.
+loading, Decisions selection, BM25F fallback and schema limits.
 
 The default worker profile declares `execute_code` even when the main agent's
 `DEFAULT_PLUGINS` is web-only. Set `WORKER_ENABLED=false` to remove worker dispatch
@@ -462,7 +482,8 @@ Mentarc-EvoAgent/
 │   ├── agent_compat.py     # BaseTool -> OpenAI SDK FunctionTool adapter
 │   ├── agent_registry.py   # Workspace-first agent profile catalog
 │   ├── sub_agent.py        # Shared interactive child and worker executor
-│   ├── runtime/           # SDK execution, worker lifecycle and tool policies
+│   ├── tool_search.py      # Exact loading, Decisions selection and BM25F fallback
+│   ├── runtime/            # SDK execution, worker lifecycle and tool policies
 │   ├── plugins/
 │   │   ├── execute_code.py # Backend dispatcher (validation + sandbox.run)
 │   │   ├── workers.py      # Worker dispatch and result collection tools
@@ -471,7 +492,7 @@ Mentarc-EvoAgent/
 │   │       ├── local.py    # LocalSubprocessBackend (LOCAL mode)
 │   │       ├── session_docker.py # SessionDockerBackend (MINIO mode)
 │   │       └── remote_docker.py  # Legacy one-shot backend
-│   └── skills/             # Three-stage skill matcher + skill manager
+│   └── skills/             # Catalog, matching, loading, proposals and extraction
 ├── configs/
 │   ├── prompts/            # SOUL.md / USER.md / MEMORY.md templates
 │   ├── skills/skill-creator# Built-in meta-skill for authoring new skills

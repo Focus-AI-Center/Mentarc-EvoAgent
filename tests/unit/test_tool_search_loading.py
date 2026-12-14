@@ -17,6 +17,7 @@ from tests.unit.test_tool_search import make_tool, search, visible
 
 @pytest.fixture(autouse=True)
 def search_settings(monkeypatch):
+    monkeypatch.setattr(settings, "TOOL_SEARCH_RERANK", "off")
     monkeypatch.setattr(settings, "TOOLSEARCH_ENABLED", True)
     monkeypatch.setattr(settings, "TOOLSEARCH_ALWAYS_LOADED", ("memory", "skill"))
     monkeypatch.setattr(settings, "TOOLSEARCH_SEARCH_SCHEMA_CHARS", 24000)

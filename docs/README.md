@@ -8,13 +8,13 @@ historical module names do not imply that every optional helper is active.
 | Mechanism | Implementation | Guide |
 |---|---|---|
 | Online entry, session loading and SDK execution | [EvoAgent](../core/agent.py), [SDKRunSession](../core/runtime/execution.py) | [Runtime composition](runtime-components.md), [routing](skill-routing.md) |
-| Skill pre-matching, lazy loading and tool grants | [Matcher](../core/skills/matcher.py), [mounter](../core/skills/tool_mounting.py) | [Skill routing](skill-routing.md), [tool lifecycle](agent-coordination.md#skill-guides-and-tool-grants) |
+| Skill pre-matching, lazy loading and tool grants | [Catalog](../core/skills/catalog.py), [Matcher](../core/skills/matcher.py), [mounter](../core/skills/tool_mounting.py) | [Skill routing](skill-routing.md), [tool lifecycle](agent-coordination.md#skill-guides-and-tool-grants) |
 | Profiles, memory index and detail files | [Workspace](../utils/workspace.py), [memory tools](../core/plugins/internal.py) | [Memory](memory.md) |
-| Skill review, references, patches, confirmation and undo | [Proposals](../core/skills/proposals.py), [manager](../core/skills/manager.py) | [Skill extraction](skill-extraction.md), [acceptance](acceptance-skill-references.md) |
+| Automatic extraction, manual review, references, patches and undo | [Extractor](../core/skills/extraction.py), [Proposals](../core/skills/proposals.py), [manager](../core/skills/manager.py) | [Skill extraction](skill-extraction.md), [acceptance](acceptance-skill-references.md) |
 | Main/child roles, direct sessions and automatic handoff | [Runner](../core/sub_agent.py), [audience instructions](../core/runtime/delegation_context.py), [internal results](../core/runtime/internal_delegation.py) | [Agent coordination](agent-coordination.md), [audience contract](runtime-contracts.md#delegation-audience) |
 | Background workers, file results, budgets and cancellation | [Worker tools](../core/plugins/workers.py), [registry](../core/runtime/workers.py) | [Workers](workers.md) |
 | Workspace agent definitions and defaults | [Agent registry](../core/agent_registry.py), [Workspace](../utils/workspace.py) | [Agent definitions](workers.md#agent-definitions) |
-| Tool Search, exact loading, BM25F ranking, schema budgets and MCP policies | [Catalog](../core/tool_search.py), [ranking](../core/tool_search_ranking.py), [MCP](../core/mcp/manager.py), [policy](../core/runtime/tool_policy.py) | [Tool Search](tool-search.md), [MCP setup and execution](mcp.md), [cloud execution](cloud-agent.md) |
+| Tool Search, exact loading, Decisions selection, BM25F ranking, schema budgets and MCP policies | [Catalog](../core/tool_search.py), [Decisions](../core/tool_search_decisions.py), [ranking](../core/tool_search_ranking.py), [MCP](../core/mcp/manager.py), [policy](../core/runtime/tool_policy.py) | [Tool Search](tool-search.md), [MCP setup and execution](mcp.md), [cloud execution](cloud-agent.md) |
 | Context compression, unloading and deterministic recovery | [Compaction](../core/context_compaction.py), [compressor](../utils/history_compressor.py), [recovery](../utils/context_recovery.py) | [Context compression](context-compression.md) |
 | Questions, typed tool outcomes and token/cost accounting | [Questions](../core/runtime/questions.py), [outcomes](../utils/tool_results.py), [usage](../utils/usage.py) | [Runtime contracts](runtime-contracts.md) |
 | SSE events and client consumption | [Events](../core/runtime/events.py), [HTTP routers](../app/api/routers/) | [SSE protocol](runtime-contracts.md#sse-event-protocol) |
@@ -26,29 +26,30 @@ historical module names do not imply that every optional helper is active.
 
 1. The API creates a user Workspace and loads the current session, profile,
    memory index, skill catalog and effective agent definitions.
-2. Ordinary task execution tries keyword and embedding pre-matching. Without a
+2. Ordinary task execution tries keyword triggers and optional embedding matching. Without a
    pre-match, the main model uses the catalog and can load skills itself. A
    matched `requires_sub_agent` skill runs an internal child first.
-3. The SDK runs tools. Skill loading grants dependencies; Tool Search discovers
-   configured capabilities; policies remain attached to the current agent.
+3. Built-in and user-defined skills can grant allowed dependencies. Extracted
+   skills discover tools through Tool Search under the current agent policy.
 4. Compression runs at turn and SDK step boundaries. Worker progress can stream
    while the main agent continues independent work. The main agent collects and
    checks delegated files before replying or asking the user a question.
 5. Normal completion saves history. Cancellation closes execution and preserves
-   confirmed facts and partial output when storage succeeds. Session completion
-   does not automatically start a memory/skill review.
+   confirmed facts and partial output when storage succeeds. Successful HTTP chat turns can start
+   [background skill extraction](skill-extraction.md#automatic-extraction).
 
 ```mermaid
 flowchart TD
     U[User] --> M[Main agent]
-    M --> K[Keyword and embedding pre-match]
+    M --> K[Keyword pre-match and optional embeddings]
     K --> R[SDK model and tools]
-    R --> S[Load skills and required tools]
+    R --> S[Load guides and discover tools on demand]
     R --> D[Internal child or worker]
     D --> F[Workspace result files]
     F --> V[Main agent reads and verifies]
     V --> U
     R --> W[Workspace SDK: profile, memory, skills and history]
+    W -. Eligible HTTP chat save .-> B[Background skill extraction]
     R --> E[Code or stdio MCP: execution backend]
     X[Direct sub-agent API] --> A[Selected agent talks to user]
 ```
@@ -82,7 +83,7 @@ handoffs do not have a general per-execution counter. It is not proof of
 successful business completion.
 `success_rate` defaults to 1.0, and ordinary turns do not automatically measure or
 recompute it. These UI labels are descriptive heuristics, not evaluated quality
-scores. Review and candidate changes follow the confirmation flow in
+scores. See the automatic and manual routes in
 [skill extraction](skill-extraction.md).
 
 ## Logging

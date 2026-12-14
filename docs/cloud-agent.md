@@ -27,7 +27,8 @@ flowchart LR
 | Task | Preferred path | Reason |
 |---|---|---|
 | Load a skill or read a reference | `skill(get)` / `skill(get_ref)` -> Workspace -> MinIO SDK | Read stored text without a sandbox invocation |
-| Propose a skill or a change | `skill(propose)` -> staged under `.meta/proposals/` -> user confirms -> Workspace -> MinIO SDK | Agents never write skills; confirmation applies the staged copy, validates paths and sizes, and patches use conditional writes |
+| Propose a skill or a change | `skill(propose)` -> staged under `.meta/proposals/` -> user confirms -> Workspace -> MinIO SDK | Confirmation validates paths and sizes before applying the proposal. Patches use conditional writes. |
+| [Automatic skill extraction](skill-extraction.md#automatic-extraction) | Successful HTTP chat save → background review → Workspace → MinIO SDK | The reviewer can create a skill or patch an extracted skill without confirmation. It cannot write reference files. |
 | Read or update durable memory | `memory` -> Workspace -> MinIO SDK | Resolve titles, preserve index conventions and handle competing writes |
 | Run a helper or transform a dataset | `execute_code` -> session Docker exec -> mounted workspace | A process, dependencies and computation are required |
 | Run a configured stdio MCP server | MCP consumer -> Docker exec in the same session sandbox | Keep its process and JSON-RPC stream alive |

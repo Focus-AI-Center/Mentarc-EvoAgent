@@ -1,28 +1,8 @@
-"""Prompt loader - loads prompt templates from markdown files.
+"""Load Markdown prompt templates with YAML frontmatter and optional variables.
 
-Each prompt is stored as a .md file with:
-- YAML frontmatter: name, description, variables list
-- Markdown body: the actual prompt template (with {variable} placeholders)
-
-configs/prompts/ contains default templates. When a new user workspace is
-created, these are copied into {workspace}/prompts/ for per-user customization.
-The Agent reads prompts from the user workspace, not from configs/prompts/.
-
-Prompt files:
-    SOUL.md            - Agent identity, capabilities and operating principles
-    USER.md            - User profile (read and written directly, no template variables)
-    SKILL_MATCH.md     - Match user requests to skills (LLM fallback)
-    SKILL_CONFIRM.md   - Candidate skill confirmation prompt
-
-Usage:
-    # Per-user prompt manager (in agent.py)
-    from configs.prompts import PromptManager
-    user_prompts = PromptManager(prompts_dir=workspace.prompts_dir())
-    body = user_prompts.read_fresh_body("SOUL")
-
-    # Default/fallback (reads from configs/prompts/)
-    from configs.prompts import prompts
-    body = prompts.render("SKILL_MATCH", skills_list="...", user_input="...")
+Workspace initialization seeds prompt files from configs/prompts/. The agent
+reads workspace prompts through the Workspace API. Background skill extraction
+uses the server template directly via prompts.get_body("AUTO_SKILL_EXTRACT").
 """
 
 import re

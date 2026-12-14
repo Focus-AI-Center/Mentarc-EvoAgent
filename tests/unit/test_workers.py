@@ -130,9 +130,10 @@ async def test_worker_inherits_configured_plugins_and_mcp_with_independent_tool_
     parent.plugin_names.clear()
     receipt = (await worker.registry.collect(["inherit"], 3))["finished"][0]
     assert receipt["status"] == "completed"
-    assert len(instances) == 2 and instances[0].calls == 0 and instances[1].calls == 1
-    assert instances[1].kwargs["workspace_cwd"] == receipt["output_dir"]
-    assert instances[1].kwargs["session_id"] == "parent"
+    # With deferred search, only the worker requested a plugin instance.
+    assert [instance.calls for instance in instances] == ([1] if search_enabled else [0, 1])
+    assert instances[-1].kwargs["workspace_cwd"] == receipt["output_dir"]
+    assert instances[-1].kwargs["session_id"] == "parent"
     assert discovered == [("alice", "parent", workspace)]
     assert [call["tool"] for call in receipt["tool_calls"]].count("worker_probe") == 1
     assert all(call["status"] == "completed" for call in receipt["tool_calls"])

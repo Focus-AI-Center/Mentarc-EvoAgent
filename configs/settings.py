@@ -24,6 +24,8 @@ DEFAULT_AGENTS_DIR = os.getenv("DEFAULT_AGENTS_DIR", "configs/agents")
 WORKSPACE_ROOT = os.getenv("WORKSPACE_ROOT", "data/workspace")
 
 # --- Agent ---
+SKILL_EXTRACT_GATE_MODEL = os.getenv("SKILL_EXTRACT_GATE_MODEL", "gpt-6-luna")
+AUTO_SKILL_EXTRACTION = os.getenv("AUTO_SKILL_EXTRACTION", "true").lower() == "true"
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 LLM_RETRY_DELAY = float(os.getenv("LLM_RETRY_DELAY", "2.0"))
 ENABLE_METRICS = os.getenv("ENABLE_METRICS", "true").lower() == "true"
@@ -85,6 +87,14 @@ DEFAULT_PLUGINS = os.getenv("DEFAULT_PLUGINS", "web_search,fetch_url")
 
 # Tool discovery controls schema visibility, not plugin/MCP authorization.
 TOOLSEARCH_ENABLED = os.getenv("TOOLSEARCH_ENABLED", "true").lower() == "true"
+TOOL_SEARCH_RERANK = os.getenv("TOOL_SEARCH_RERANK", "decisions").strip().lower()
+TOOL_SEARCH_DECISIONS_MODEL = os.getenv("TOOL_SEARCH_DECISIONS_MODEL", "gpt-6-luna")
+TOOL_SEARCH_DECISIONS_TIMEOUT_SEC = float(os.getenv("TOOL_SEARCH_DECISIONS_TIMEOUT_SEC", "5"))
+TOOL_SEARCH_DECISIONS_MAX_CANDIDATES = int(os.getenv("TOOL_SEARCH_DECISIONS_MAX_CANDIDATES", "80"))
+if TOOL_SEARCH_RERANK not in {"off", "decisions"}:
+    raise ValueError("TOOL_SEARCH_RERANK must be off or decisions")
+if not 0 < TOOL_SEARCH_DECISIONS_TIMEOUT_SEC < float("inf") or TOOL_SEARCH_DECISIONS_MAX_CANDIDATES < 1:
+    raise ValueError("Tool search timeout and candidate count must be positive")
 TOOLSEARCH_SEARCH_SCHEMA_CHARS = int(os.getenv("TOOLSEARCH_SEARCH_SCHEMA_CHARS", "24000"))
 TOOLSEARCH_ACTIVE_SCHEMA_CHARS = int(os.getenv("TOOLSEARCH_ACTIVE_SCHEMA_CHARS", "64000"))
 TOOLSEARCH_ALWAYS_LOADED = tuple(
@@ -98,6 +108,10 @@ TOOLSEARCH_ALWAYS_LOADED = tuple(
 )
 
 # --- Skill ---
+SKILL_CATALOG_TOKEN_BUDGET = int(os.getenv("SKILL_CATALOG_TOKEN_BUDGET", "7000"))
+if SKILL_CATALOG_TOKEN_BUDGET < 512:
+    raise ValueError("SKILL_CATALOG_TOKEN_BUDGET must be at least 512")
+SKILL_MATCH_EMBEDDING_ENABLED = os.getenv("SKILL_MATCH_EMBEDDING_ENABLED", "false").lower() == "true"
 SKILL_MATCH_EMBEDDING_THRESHOLD = float(os.getenv("SKILL_MATCH_EMBEDDING_THRESHOLD", "0.75"))
 
 # --- Image (Doubao / Volcengine) ---

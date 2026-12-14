@@ -21,7 +21,7 @@ For `.meta/mcp.json`, supported transports, filters and shared stdio startup, se
 
 Candidates include loaded internal tools, enabled plugins and configured MCP tools after include/exclude filtering. MCP tools retain full names such as `mcp__server__docs__lookup`; sandbox stdio tools use `mcp__sandbox__`.
 
-Capability queries use local BM25F ranking over tool names, descriptions and
+Local BM25F ranking operates over tool names, descriptions and
 parameter schemas. Field weights are 4, 2 and 1 respectively; descriptions and
 schemas are normalized by field length. This gives focused definitions more
 weight than equally relevant text buried in a long definition. Matching tool
@@ -31,9 +31,26 @@ and CJK phrases use adjacent-character bigrams. Common query filler words do not
 contribute to BM25F. Parameter-only capabilities can therefore match even if the
 name and short description omit them.
 
-This is local lexical retrieval, without embedding, Decisions or another model
-request. It does not translate a query into a different language. Use the tool's
-name or words appearing in its available metadata when a query finds no match.
+With the default `TOOL_SEARCH_RERANK=decisions`, the [selector](../core/tool_search_decisions.py)
+posts the query, candidate names and short descriptions to `/decisions` on the
+primary OpenAI-compatible endpoint. This can incur model charges. An exact
+`query` match returns directly. The `names` mode always bypasses Decisions.
+Set `TOOL_SEARCH_RERANK=off` for local-only BM25F search.
+
+The choice question includes all eligible candidates up to 80 by default, so a
+cross-language match can be selected even with no shared words. For larger
+catalogs, only the best local matches up to that cap are sent. The chosen tool
+comes first, then other tools with probability at least 0.1 up to the requested
+limit. A no-match decision returns no tools unless the best candidate reaches
+0.25, in which case only that tool is selected. Invalid replies, timeouts and
+provider failures fall back to local ranking without retry. Provider usage is
+recorded under `tool_search_decisions`.
+
+The search description includes up to 6,000 characters of deferred capabilities.
+Context-dependent permissions are evaluated at search time and excluded from
+the static overview. MCP tools appear after discovery. A plugin class can set
+`tool_search_name_only = True` to allow exact loading while excluding it from
+capability ranking and Decisions candidates.
 
 | Parameter | Rule |
 |---|---|
@@ -62,7 +79,7 @@ means it created a new independent search grant. Each matched row includes its
 source, a short description and complete-definition `schema_chars`, without
 returning the parameter schema in the search result body. Missing exact names
 have `loaded=false` and `reason=not_found` or `ambiguous_name`. A capability query
-sets `has_more=true` when additional ranked matches exist beyond its `limit`.
+sets `has_more=true` when additional local matches exist beyond its `limit`. Decisions returns a final selection without pagination.
 Full schemas appear in the next model call.
 
 ## Schema character budgets
@@ -103,9 +120,9 @@ independent grants to configured tools retain their existing run lifetime.
 
 ## Loading sequence
 
-1. Agent creation retains candidate tools on the server. Resident tools and `toolsearch` are immediately visible.
+1. Agent creation reads plugin class metadata. Resident and required plugins are constructed immediately. Other configured plugins with static metadata wait until a search or Skill grant requires them.
 2. The first search discovers enabled MCP catalogs. Explicit resident or required MCP names trigger earlier discovery. Protocol adaptation, names and filters remain unchanged.
-3. Search activates matching tools for this run.
+3. Search checks both budgets before constructing a deferred plugin. A failed constructor returns `initialization_failed` and consumes no grant budget. Successful loads reuse the instance within this agent.
 4. The SDK recalculates enabled tools before the next model call and includes their full schemas.
 5. Business tools run through their existing executor. Their original `is_enabled` conditions still apply.
 
@@ -123,6 +140,10 @@ This is application-side search implemented using dynamic tool visibility in the
 
 ```dotenv
 TOOLSEARCH_ENABLED=true
+TOOL_SEARCH_RERANK=decisions
+TOOL_SEARCH_DECISIONS_MODEL=gpt-6-luna
+TOOL_SEARCH_DECISIONS_TIMEOUT_SEC=5
+TOOL_SEARCH_DECISIONS_MAX_CANDIDATES=80
 TOOLSEARCH_SEARCH_SCHEMA_CHARS=24000
 TOOLSEARCH_ACTIVE_SCHEMA_CHARS=64000
 TOOLSEARCH_ALWAYS_LOADED=memory,skill,update_user_profile,todo_manager,ask_user_question,sub_agent,parent_history,worker,worker_status,workspace_file
@@ -140,7 +161,8 @@ resolves the same user's enabled MCP services using the parent execution session
 It maintains its own search visibility and loads its own skill guides; the
 parent's existing search and skill grants do not automatically load child schemas.
 
-Matched skills, configured child skills and manual `skill(get)` calls grant
+Extracted skills use tool search even if older metadata lists dependencies.
+For other skills, automatic loads, configured child loads and `skill(get)` grant
 their `required_tools`, including supported aliases. Missing built-in plugin
 instances are initialized for the current identity; MCP requirements still use
 configured services. A reference-first read includes its main guide. This does

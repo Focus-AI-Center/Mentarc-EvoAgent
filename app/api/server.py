@@ -151,6 +151,13 @@ async def health():
 
 
 @app.on_event("shutdown")
+async def _shutdown_skill_extraction():
+    from core.skills.extraction import shutdown
+
+    await shutdown()
+
+
+@app.on_event("shutdown")
 async def _shutdown_mcp_sessions():
     """Close long-lived MCP exec sessions and shared sandbox containers."""
     try:

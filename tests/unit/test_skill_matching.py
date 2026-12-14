@@ -3,7 +3,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,14 +12,14 @@ from core.skills import Skill
 from utils.usage import current_usage, usage_scope
 
 
-def matcher(monkeypatch):
-    monkeypatch.setattr(module, "AsyncOpenAI", lambda **kwargs: None)
+def matcher():
     return module.SkillMatcher(SimpleNamespace())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("block_input", [True, False])
 async def test_embedding_wait_keeps_the_event_loop_available(monkeypatch, block_input):
+    monkeypatch.setattr(module.settings, "SKILL_MATCH_EMBEDDING_ENABLED", True)
     started, release = threading.Event(), threading.Event()
     collectors = []
 
@@ -31,7 +31,7 @@ async def test_embedding_wait_keeps_the_event_loop_available(monkeypatch, block_
         return [1.0, 0.0]
 
     monkeypatch.setattr(module, "get_embedding", embed)
-    engine = matcher(monkeypatch)
+    engine = matcher()
     skills = {"research": Skill(name="research", description="Research supplied sources")}
     with usage_scope() as collector:
         task = asyncio.create_task(engine.match("input", "alice", skills))
@@ -51,14 +51,15 @@ async def test_embedding_wait_keeps_the_event_loop_available(monkeypatch, block_
 
 @pytest.mark.asyncio
 async def test_unmatched_input_returns_to_the_main_agent_without_a_separate_matching_call(monkeypatch):
-    monkeypatch.setattr(module, "get_embedding", lambda text: [])
-    engine = matcher(monkeypatch)
-    engine._llm_match = AsyncMock(side_effect=AssertionError("No dedicated matching-model call"))
+    monkeypatch.setattr(module.settings, "SKILL_MATCH_EMBEDDING_ENABLED", False)
+    embed = Mock(side_effect=AssertionError("No dedicated matching call"))
+    monkeypatch.setattr(module, "get_embedding", embed)
+    engine = matcher()
     result = await engine.match(
         "unmatched input", "alice", {"research": Skill(name="research", description="Research")}
     )
     assert result.skill is None
-    engine._llm_match.assert_not_awaited()
+    embed.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -67,7 +68,7 @@ async def test_keyword_match_does_not_issue_embedding_requests(monkeypatch):
         raise AssertionError("Keyword matches do not need embeddings")
 
     monkeypatch.setattr(module, "get_embedding", unexpected)
-    engine = matcher(monkeypatch)
+    engine = matcher()
     skill = Skill(name="research", description="Research", triggers=["compare sources"])
     result = await engine.match("COMPARE SOURCES for this report", "alice", {"research": skill})
     assert result.skill is skill and result.match_type == "keyword"

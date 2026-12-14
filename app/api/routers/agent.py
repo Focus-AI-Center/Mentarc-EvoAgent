@@ -12,6 +12,7 @@ from app.schema.agent import AgentRequest
 from core.agent import EvoAgent, run_session_update_stream
 from core.plugins.internal import _FRONTMATTER_RE, _PARAM_TO_FIELD, _parse_user_fields
 from core.runtime.delegation_context import request_input
+from core.skills import extraction
 from utils.extractors import INPUT_EXTRACTORS, OUTPUT_EXTRACTORS
 from utils.logger import logger
 from utils.ws_call import ws_call
@@ -71,10 +72,13 @@ async def chat(request: AgentRequest, req: Request):
 
     async def generate():
         responses = {}
+        review = True
         try:
             async with aclosing(agent.run_stream(user_input)) as source:
                 async for event in source:
                     event["requestId"] = request_id
+                    if event.get("code") in (0, 10, 12):
+                        review = False
                     if event.get("code") == 2:
                         key = (event.get("source_agent", ""), event.get("task_id", ""))
                         responses[key] = responses.get(key, "") + event.get("content", "")
@@ -101,6 +105,11 @@ async def chat(request: AgentRequest, req: Request):
                                     yield f"data: {json.dumps({'code': 11, 'content': json.dumps(analysis, ensure_ascii=False), 'requestId': request_id}, ensure_ascii=False)}\n\n"
 
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if review:
+                try:
+                    extraction.schedule(agent, request.data.input)
+                except Exception as exc:
+                    logger.warning("Could not schedule skill review ({})", type(exc).__name__)
         except Exception as e:
             logger.opt(exception=True).error("Stream error: {}", e)
             yield f"data: {json.dumps({'code': 3, 'content': f'error: {str(e)}', 'requestId': request_id})}\n\n"

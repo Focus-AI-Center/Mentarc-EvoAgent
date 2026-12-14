@@ -9,6 +9,8 @@ Provides:
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from agents import FunctionTool
@@ -51,6 +53,14 @@ class BaseTool:
         pass
 
 
+@dataclass
+class RuntimeFunctionTool(FunctionTool):
+    """Server-only discovery metadata, preserved by SDK tool copies."""
+
+    prepare_plugin: Callable | None = None
+    tool_search_name_only: bool = False
+
+
 def convert_tool(tool_instance: Any) -> FunctionTool:
     """Convert a tool instance (with name/description/param_anno/__call__)
     to an OpenAI Agents SDK FunctionTool.
@@ -79,7 +89,9 @@ def convert_tool(tool_instance: Any) -> FunctionTool:
             logger.opt(exception=True).error("Tool {} error: {}", name, e)
             return json.dumps({"status": "error", "success": False, "error": str(e)}, ensure_ascii=False)
 
-    return FunctionTool(
+    return RuntimeFunctionTool(
+        prepare_plugin=getattr(tool_instance, "prepare_plugin", None),
+        tool_search_name_only=getattr(tool_instance, "tool_search_name_only", False),
         name=name,
         description=description,
         params_json_schema=schema,

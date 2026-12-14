@@ -74,6 +74,11 @@ class Skill(BaseModel):
     # References (lazy-loaded content like templates)
     references: dict[str, str] = Field(default_factory=dict)
 
+    @property
+    def runtime_required_tools(self) -> list[str]:
+        """Learned guides discover tools at execution time, including legacy guides."""
+        return [] if self.source == "extracted" else self.required_tools
+
     @field_validator("references")
     @classmethod
     def validate_references(cls, value):
@@ -137,7 +142,8 @@ def skill_from_md(content: str, fallback_name: str = "") -> Skill:
     meta["instructions"] = normalize_tool_references(body.strip())
     if isinstance(meta.get("required_tools"), list):
         meta["required_tools"] = [canonical_tool_name(name) for name in meta["required_tools"]]
-    if fallback_name and "name" not in meta:
+    # Nested templates often declare only the leaf name. Calls and history use the full path.
+    if fallback_name and ("/" in fallback_name or "name" not in meta):
         meta["name"] = fallback_name
 
     return Skill.model_validate(meta)

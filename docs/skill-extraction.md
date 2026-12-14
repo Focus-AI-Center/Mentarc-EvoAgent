@@ -1,6 +1,6 @@
 # Skill extraction and reference files
 
-The session updater and `session-reviewer` use an LLM to identify reusable workflows. Agents never write skills: the `skill` tool offers `list`, `get`, `get_ref` and `propose`. A proposal is staged on the server, shown to the user as a card with every file, and applied only when the user confirms. Extraction rules (criteria, fields, when to split into references) live in one place, [SKILL_EXTRACT](../configs/prompts/SKILL_EXTRACT.md); the session updater appends it and `session-reviewer` points to it.
+The session updater and `session-reviewer` use an LLM to identify reusable workflows. In a manual review, the `skill` tool offers `list`, `get`, `get_ref` and `propose`. A proposal is staged on the server, shown to the user as a card with every file, and applied only when the user confirms. Manual review rules live in [SKILL_EXTRACT](../configs/prompts/SKILL_EXTRACT.md); the session updater appends it and `session-reviewer` points to it.
 
 ## Review audience
 
@@ -25,7 +25,7 @@ its system prompt. See [invocation audience](agent-coordination.md#invocation-au
 
 ![Offline Evolution Loop](figures/offline-loop.svg)
 
-A review starts only on demand: the user's "Update memory" button (`POST /api/agent/update-session`, an independent `SessionUpdater`) or a request in the conversation that makes the main agent delegate to `session-reviewer`. Nothing is reviewed automatically after a turn. The life of one skill proposal:
+Manual review starts on demand through the user's "Update memory" button (`POST /api/agent/update-session`, an independent `SessionUpdater`) or a request in the conversation that makes the main agent delegate to `session-reviewer`. The diagram shows a manual proposal.
 
 ```mermaid
 flowchart TD
@@ -54,20 +54,50 @@ flowchart TD
 
 For updates, the base check covers editable main content and the references supplied by the proposal; usage counters and timestamps do not invalidate it. Patches read the current target and require one exact match. Earlier edits elsewhere can be preserved as long as that match remains unique; the final patch write uses `If-Match` against the version just read. Replacing or patching an existing skill keeps one previous version under `.meta/skill_prev/` for undo. A newly created skill has no previous version.
 
-## Why not extract automatically?
+## Automatic extraction
 
-This release starts a review when the user requests one and requires confirmation before a proposed skill change is applied. The design gives the user control over persistent instructions for these reasons:
+`AUTO_SKILL_EXTRACTION` defaults to `true`. Set it to `false` and restart to keep
+only the confirmation flow above. The main HTTP chat route schedules a
+[background review](../core/skills/extraction.py) after normal stream completion
+and a successful history save. Errors, cancellation, question cards and proposal
+cards skip this route. Direct worker sessions, CLI calls and the Update memory
+endpoint do not schedule it.
 
-- **A reusable method needs evidence.** An ordinary request, an unadopted model suggestion or a one-off result can be mistaken for a workflow. The extraction criteria ask for a method the user provided or explicitly adopted, with inputs and outputs that generalize.
-- **Tool activity needs interpretation.** A tool-call count or the use of a built-in skill describes execution activity. The reviewer still needs to judge whether the conversation contains a reusable method and new value.
-- **Persistent edits should be visible.** A proposal card lets the user inspect each affected file before it is changed. Exact-fragment patches and a previous version for undo help recover from an accepted edit that later proves unsuitable.
-- **A saved skill affects future turns.** Skills enter the catalog the agent chooses from, and loading one grants its required tools. Confirmation makes those changes an explicit user decision.
-- **Reviews consume runtime resources.** A review adds model work. Running it after every turn also requires lifecycle handling for shutdowns, disconnects and concurrent requests. On-demand reviews let the user choose when that work is useful.
-- **Source text needs judgment.** Conversations can contain instructions from web pages, emails and other external sources. The reviewer and user should distinguish those instructions from a method intended for reuse before saving them as a skill.
+The reviewer checks the latest user text for new evidence. It skips empty
+messages, common acknowledgements and recognized opt-outs. It sends the latest
+text, up to six earlier dialogue messages (3,000 characters each), loaded skill
+names and a catalog to the configured models. Raw tool messages, attachment
+blocks and synthetic history summaries are excluded. Input over 30 KiB is skipped.
 
-Confirmation adds a user action and can slow skill accumulation. These design considerations do not establish a measured error rate or a task-performance advantage over automatic extraction.
+1. The primary endpoint (`OPENAI_API_BASE`) receives a single `POST /decisions`
+   predicate named `reusable_method` using `SKILL_EXTRACT_GATE_MODEL` (default
+   `gpt-6-luna`). Screening uses shorter excerpts and a compact catalog.
+   A probability below 0.2 stops the review before any chat completion.
+   Explicit save requests bypass screening. A timeout (10 seconds), unsupported
+   endpoint or invalid answer falls through to full extraction without retrying
+   the predicate. Check the `skill_gate` and `skill_extraction` usage logs separately.
+2. The main model (`MODEL`) follows the [automatic policy](../configs/prompts/AUTO_SKILL_EXTRACT.md).
+   It can skip, create one new skill or inspect an extracted skill for one
+   exact patch. A user-supplied SOP or an explicitly adopted method qualifies.
+   A one-off task or an unaccepted model suggestion does not. These semantic
+   decisions depend on the model. The server checks that the evidence quote
+   occurs in the latest user text.
+3. Automatic writes take effect without a confirmation card. New skills have
+   source `extracted`, retain the source session ID and can match subsequent
+   requests. Their creation requires an unused name. A patch requires the same
+   confirmed extracted document the reviewer read. It preserves metadata and
+   references and saves the previous version for undo. A pending proposal
+   for the same name blocks the write. Delete an unwanted new skill through
+   the existing skill manager.
 
-An optional future background review can use the same `propose` flow and retain user confirmation. The proposal store already provides expiration and a per-user pending limit; a background trigger and evidence gate would need to be implemented separately.
+The extractor cannot call tools, grant dependencies, edit built-in or
+user-defined skills, write reference files or update profile and memory.
+Use manual proposals for those skill edits that require confirmation.
+Background model calls incur additional cost. Usage is logged separately
+from chat metrics. Jobs run serially per user within each process, with a
+90-second execution timeout and a process limit of 32 outstanding jobs.
+Shutdown waits up to five seconds before cancellation. Jobs are best effort
+and do not survive a restart.
 
 ## When to split
 
@@ -118,7 +148,7 @@ Before a skill is replaced, patched or deleted, its current `SKILL.md` and refer
 
 `skill(action="get", name="buyer-lead-screening")` returns the main text, skill directory and reference list without loading all reference bodies. Read details with `skill(action="get_ref", name="buyer-lead-screening", ref_filename="screening-rules.md")`.
 
-If the main guide has not been loaded, a reference-first read includes it before the reference body. Loading a guide also grants its required tools to that agent. After history compression unloads a guide, it can be read again with its original text and tool grants. See [agent coordination](agent-coordination.md).
+If the main guide has not been loaded, a reference-first read includes it before the reference body. Built-in and user-defined guides grant allowed dependencies when loaded. Extracted guides use `toolsearch`. After compression unloads a guide, reload it to restore the original instructions and any applicable grants. See [agent coordination](agent-coordination.md).
 
 ### Exact patches
 

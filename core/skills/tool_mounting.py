@@ -3,7 +3,8 @@
 from core.agent_compat import convert_tools
 from core.plugins import _normalize_plugin_name, initialize_plugins
 from core.skills import skill_from_md
-from utils.skill_history import loaded_skill_names
+from core.skills.catalog import render_guide
+from utils.skill_history import has_main_guide, loaded_skill_names, skill_loads
 from utils.tool_names import canonical_tool_name
 from utils.ws_call import ws_call
 
@@ -31,7 +32,7 @@ class SkillToolMounter:
         if not raw:
             return
         skill = skill_from_md(raw, fallback_name=name)
-        names = {canonical_tool_name(tool) for tool in skill.required_tools}
+        names = {canonical_tool_name(tool) for tool in skill.runtime_required_tools}
         if self.policy:
             names = {name for name in names if self.policy.allows(name)}
         existing = {_normalize_plugin_name(tool.name) for tool in self.tools}
@@ -51,12 +52,31 @@ class SkillToolMounter:
                 await self.catalog.mount_skill_tools(names, convert_tools(new, policy=self.policy))
             else:
                 self.agent.tools.extend(convert_tools(new, policy=self.policy))
+        return skill
 
     async def restore(self, history):
-        for name in loaded_skill_names(history):
-            await self.on_loaded(name)
+        restored = {}
+        for message, args in skill_loads(history):
+            name = args["name"]
+            if not has_main_guide(message, name):
+                continue
+            if name not in restored:
+                restored[name] = await self.on_loaded(name)
+            skill = restored[name]
+            if (
+                skill
+                and skill.source == "extracted"
+                and not message["content"].startswith(render_guide(skill, []))
+            ):
+                # A background patch can change the guide between turns.
+                message["skill_unloaded"] = True
+                message["content"] = (
+                    f"Skill '{name}' changed. Reload it with skill(action='get', name={name!r})."
+                )
+        self.loaded.intersection_update(loaded_skill_names(history))
         for tool in self.tools:
             if tool.name == "skill":
+                tool._got_skills.difference_update(restored)
                 tool._got_skills.update(self.loaded)
 
     async def bind(self, agent, catalog):

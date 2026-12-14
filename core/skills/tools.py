@@ -23,7 +23,7 @@ class ListSkillsTool(BaseTool):
         self._user_id = user_id
 
     async def __call__(self, query: str = "", **kwargs) -> str:
-        skills = self._skill_manager.get_all_skills(self._user_id)
+        skills = self._skill_manager.get_all_skills(self._user_id, include_references=False)
         if not skills:
             return "No skills available."
 
@@ -64,7 +64,7 @@ class ActivateSkillTool(BaseTool):
         self._user_id = user_id
 
     async def __call__(self, skill_name: str, **kwargs) -> str:
-        skills = self._skill_manager.get_all_skills(self._user_id)
+        skills = self._skill_manager.get_all_skills(self._user_id, include_references=False)
         skill = skills.get(skill_name)
         if not skill:
             return f"Skill '{skill_name}' not found."

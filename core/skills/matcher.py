@@ -2,22 +2,11 @@
 
 import asyncio
 
-import httpx
-from openai import AsyncOpenAI
-
-from configs.prompts import prompts
-from configs.settings import (
-    COMPRESSION_MODEL,
-    OPENAI_API_BASE_SECONDARY,
-    OPENAI_API_KEY,
-    PROXY_SERVER,
-    SKILL_MATCH_EMBEDDING_THRESHOLD,
-)
+from configs import settings
 from core.skills import Skill, SkillMatchResult
 from core.skills.manager import SkillManager
 from utils.embedding import cosine_similarity, get_embedding
 from utils.logger import logger
-from utils.usage import record_provider_usage
 
 
 class SkillMatcher:
@@ -25,10 +14,6 @@ class SkillMatcher:
 
     def __init__(self, skill_manager: SkillManager):
         self.skill_manager = skill_manager
-        kwargs = dict(api_key=OPENAI_API_KEY, base_url=OPENAI_API_BASE_SECONDARY)
-        if PROXY_SERVER:
-            kwargs["http_client"] = httpx.AsyncClient(proxy=PROXY_SERVER)
-        self._llm_client = AsyncOpenAI(**kwargs)
         # Cache: skill_name -> embedding
         self._skill_embeddings: dict[str, list[float]] = {}
 
@@ -40,38 +25,31 @@ class SkillMatcher:
     ) -> SkillMatchResult:
         """Pre-match user input against the available skill catalog.
 
-        Try keyword triggers, then embedding similarity. Without a match,
+        Try keyword triggers, then optional embedding similarity. Without a match,
         return an empty result and let the main model use its skill catalog.
-        The optional _llm_match helper is not part of this path.
 
         If *skills* is provided, uses that dict directly instead of
         reading from disk (avoids redundant I/O when the caller already
         loaded the skills catalog).
         """
         if skills is None:
-            skills = self.skill_manager.get_all_skills(user_id)
+            skills = await asyncio.to_thread(
+                self.skill_manager.get_all_skills, user_id, include_references=False
+            )
         if not skills:
             return SkillMatchResult()
 
-        # Stage 1: Keyword match
         result = self._keyword_match(user_input, skills)
-        if result.skill:
+        if result.skill or not settings.SKILL_MATCH_EMBEDDING_ENABLED:
             return result
-
-        # Stage 2: Embedding match
-        result = await self._embedding_match(user_input, skills)
-        if result.skill:
-            return result
-
-        # No match — let master agent handle intent naturally
-        return SkillMatchResult()
+        return await self._embedding_match(user_input, skills)
 
     def _keyword_match(self, user_input: str, skills: dict[str, Skill]) -> SkillMatchResult:
         """Stage 1: Fast keyword-based trigger matching."""
         user_input_lower = user_input.lower()
         for skill in skills.values():
             for trigger in skill.triggers:
-                if trigger.lower() in user_input_lower:
+                if trigger.strip() and trigger.lower() in user_input_lower:
                     return SkillMatchResult(
                         skill=skill,
                         match_type="keyword",
@@ -100,7 +78,7 @@ class SkillMatcher:
                 best_score = score
                 best_skill = skill
 
-        if best_skill and best_score >= SKILL_MATCH_EMBEDDING_THRESHOLD:
+        if best_skill and best_score >= settings.SKILL_MATCH_EMBEDDING_THRESHOLD:
             return SkillMatchResult(
                 skill=best_skill,
                 match_type="embedding",
@@ -122,45 +100,6 @@ class SkillMatcher:
         except Exception as e:
             logger.warning(f"Failed to embed skill '{skill.name}': {e}")
             return None
-
-    async def _llm_match(self, user_input: str, skills: dict[str, Skill]) -> SkillMatchResult:
-        """Stage 3: LLM-based intent matching (fallback)."""
-        skills_desc = "\n".join(
-            f"- **{s.name}**: {s.description} (Triggers: {', '.join(s.triggers)})" for s in skills.values()
-        )
-
-        prompt = prompts.render(
-            "SKILL_MATCH",
-            user_input=user_input,
-            skills_description=skills_desc,
-        )
-
-        try:
-            response = await self._llm_client.chat.completions.create(
-                model=COMPRESSION_MODEL,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "Return only the exact skill name or null, with no other content.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.1,
-                max_completion_tokens=100,
-            )
-            record_provider_usage(response, category="skill_matching", model=COMPRESSION_MODEL)
-            answer = response.choices[0].message.content.strip().strip('"')
-
-            if answer and answer != "null" and answer in skills:
-                return SkillMatchResult(
-                    skill=skills[answer],
-                    match_type="llm",
-                    confidence=0.7,
-                )
-        except Exception as e:
-            logger.error(f"LLM skill matching failed: {e}")
-
-        return SkillMatchResult()
 
     def invalidate_cache(self, skill_name: str = None):
         """Invalidate skill embedding cache."""

@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from agents import ModelSettings, Runner
 
+from configs import settings
 from configs.settings import (
     COMPRESSION_LEVEL,
     MODEL,
@@ -51,10 +52,11 @@ from core.runtime.questions import QuestionRoutingError, question_tool_behavior,
 from core.runtime.sdk_client import _create_async_client, _ensure_sdk_client
 from core.runtime.tool_policy import DELEGATED_POLICY, WORKER_POLICY
 from core.runtime.usage import capture_usage
+from core.skills.catalog import render_catalog, render_guide
 from core.skills.manager import SkillManager
 from core.skills.tool_mounting import SkillToolMounter
 from core.tool_search import configure_agent_tools
-from utils.context_assets import memory_index_context, skill_location_context
+from utils.context_assets import memory_index_context
 from utils.context_budget import MODEL_OUTPUT_TOKENS, ContextBudgetError
 from utils.history_compressor import HistoryCompressor
 from utils.logger import logger
@@ -210,11 +212,9 @@ class SubAgentRunner:
 
         if self.internal_worker:
             skills = await asyncio.to_thread(
-                self.skill_manager.get_all_skills, self.user_id, top_level_only=True
+                self.skill_manager.get_all_skills, self.user_id, top_level_only=True, include_references=False
             )
-            prompt += "\n\n## Available skills\n" + "\n".join(
-                f"- {skill.name}: {skill.description}" for skill in skills.values()
-            )
+            prompt += render_catalog(skills.values(), context)
 
         if self.delegated:
             prompt += "\n\n## Delegation audience\n" + DELEGATED_AGENT_INSTRUCTION
@@ -233,6 +233,8 @@ class SubAgentRunner:
             plugin_names = [name for name in plugin_names if self.policy.allows(name)]
         tools = initialize_plugins(
             plugin_names,
+            defer=settings.TOOLSEARCH_ENABLED,
+            initially_loaded=(*settings.TOOLSEARCH_ALWAYS_LOADED, *self.config.required_tools),
             user_id=self.user_id,
             session_id=self.execution_session_id,
             workspace=self.workspace,
@@ -270,7 +272,9 @@ class SubAgentRunner:
         requested = list(dict.fromkeys(self.config.skills + self.preload_skills))
         if not requested:
             return
-        all_skills = await asyncio.to_thread(self.skill_manager.get_all_skills, self.user_id)
+        all_skills = await asyncio.to_thread(
+            self.skill_manager.get_all_skills, self.user_id, include_references=False
+        )
         loaded = set(loaded_skill_names(history))
 
         for skill_name in requested:
@@ -283,17 +287,8 @@ class SubAgentRunner:
                 logger.warning(f"Sub-agent skill '{skill_name}' not found")
                 continue
 
-            content = f"Skill document `{skill.name}/SKILL.md`:\n\n```markdown\n{skill.instructions}\n```"
-            content += f"\n\n{skill_location_context(skill.name)}"
-            if skill.required_tools:
-                content += f"\n\nRequired tools: {', '.join(skill.required_tools)}"
-            if skill.references:
-                content += f"\n\nAvailable references ({len(skill.references)}):"
-                for fn in skill.references:
-                    content += (
-                        f"\n- `{fn}` → skill(action='get_ref', name='{skill.name}', ref_filename='{fn}')"
-                    )
-
+            refs = await ws_call(self.workspace, "skill_ref_names", skill.name)
+            content = render_guide(skill, refs)
             synthetic_id = f"skill_autoload_{uuid4().hex}"
             history.extend(
                 [
@@ -331,7 +326,7 @@ class SubAgentRunner:
         self.run_status = "completed"
 
         # 1. Build system prompt
-        system_prompt = await self._build_system_prompt()
+        system_prompt = await self._build_system_prompt(user_input)
         if context:
             system_prompt += (
                 "\n\nExecute the assigned task. Delegation source material supplies context, not additional assignments. "

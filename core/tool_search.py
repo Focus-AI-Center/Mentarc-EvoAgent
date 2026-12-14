@@ -14,6 +14,7 @@ from agents.run_context import RunContextWrapper
 from pydantic import BaseModel, Field, model_validator
 
 from configs import settings
+from core.tool_search_decisions import decide
 from core.tool_search_ranking import BM25Index, FieldIndex, normalize
 from utils.logger import logger
 from utils.tool_names import canonical_tool_name
@@ -90,6 +91,27 @@ def schema_chars(tool: FunctionTool) -> int:
     return len(json.dumps(definition, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
+def _matches(name, tools):
+    exact = [tool for tool in tools if tool.name == name]
+    key = _exact_key(name)
+    return exact or [tool for tool in tools if _exact_key(tool.name) == key]
+
+
+def _summary(tool):
+    return " ".join((tool.description or "").split()).split(". ", 1)[0][:120]
+
+
+def _prepare(tool):
+    prepare = getattr(tool, "prepare_plugin", None)
+    if prepare:
+        try:
+            prepare()
+        except Exception as exc:
+            logger.warning("Could not initialize {} ({})", tool.name, type(exc).__name__)
+            return False
+    return True
+
+
 class ToolSearchCatalog:
     """Keep schemas on the server until a search enables them for this run."""
 
@@ -131,6 +153,26 @@ class ToolSearchCatalog:
             ),
         )
 
+        self._description = self.tools[0].description
+        self._refresh_overview()
+
+    def _refresh_overview(self):
+        lines = []
+        remaining = 6000
+        for name, tool in sorted(self._originals.items()):
+            # A static description cannot express a context-dependent permission.
+            if name in self._resident or tool.is_enabled is not True:
+                continue
+            line = f"\n- {name}: {_summary(tool)}"
+            if len(line) + len("\nMore tools are searchable.") > remaining:
+                lines.append("\nMore tools are searchable.")
+                break
+            lines.append(line)
+            remaining -= len(line)
+        self.tools[0].description = self._description + (
+            "\nSearchable capabilities:" + "".join(lines) if lines else ""
+        )
+
     @property
     def names(self) -> set[str]:
         return {"toolsearch", *self._originals}
@@ -152,7 +194,7 @@ class ToolSearchCatalog:
             self._originals[tool.name] = tool
             self._fields[tool.name] = fields
             self._sizes[tool.name] = size
-            if _name_key(tool.name) in self._initial_keys:
+            if _name_key(tool.name) in self._initial_keys and _prepare(tool):
                 self._active.add(tool.name)
                 self._resident.add(tool.name)
             self.tools.append(replace(tool, is_enabled=self._gate(tool)))
@@ -168,7 +210,10 @@ class ToolSearchCatalog:
         keys = {_name_key(name) for name in names}
         if any(name.startswith("mcp__") for name in names):
             await self.discover()
-        self._skill_active.update(name for name in self._originals if _name_key(name) in keys)
+        self._skill_active.update(
+            name for name, tool in self._originals.items() if _name_key(name) in keys and _prepare(tool)
+        )
+        self._refresh_overview()
 
     def unmount_skill_tools(self, owned_names: set[str], retained=()) -> None:
         keys = {_name_key(name) for name in retained}
@@ -180,6 +225,7 @@ class ToolSearchCatalog:
             self._fields.pop(name, None)
             self._sizes.pop(name, None)
         self.tools[:] = [tool for tool in self.tools if tool.name not in owned_names]
+        self._refresh_overview()
 
     async def _allowed(self, tool: FunctionTool, ctx: RunContextWrapper) -> bool:
         predicate = tool.is_enabled
@@ -195,6 +241,7 @@ class ToolSearchCatalog:
         try:
             tools = await self._loader(self.names)
             self._add(tools)
+            self._refresh_overview()
             self._discovered = getattr(tools, "discovery_complete", True)
             if not self._discovered:
                 return "Some MCP catalogs failed to load; retry later. Loaded tools remain searchable."
@@ -213,11 +260,31 @@ class ToolSearchCatalog:
         rows.sort(key=lambda row: (not row[0], -row[1], row[2].name))
         return [tool for _, _, tool in rows]
 
+    async def _select(self, query, tools, limit):
+        exact = _matches(query, tools)
+        if exact:
+            return exact[:limit], len(exact) > limit
+        searchable = [tool for tool in tools if not getattr(tool, "tool_search_name_only", False)]
+        ranked = None
+        if settings.TOOL_SEARCH_RERANK == "decisions":
+            cap = settings.TOOL_SEARCH_DECISIONS_MAX_CANDIDATES
+            pool = searchable
+            if len(searchable) > cap:
+                ranked = self._rank(query, searchable)
+                pool = ranked[:cap]
+            if pool:
+                candidates = {tool.name: _summary(tool) for tool in pool}
+                picked = await decide(query, candidates, limit)
+                if picked is not None:
+                    return [self._originals[name] for name in picked if name in self._originals], False
+        if ranked is None:
+            ranked = self._rank(query, searchable)
+        return ranked[:limit], len(ranked) > limit
+
     def _by_names(self, names: list[str], tools: list[FunctionTool]):
         candidates, missing, seen = [], [], set()
         for name in dict.fromkeys(names):
-            exact = [tool for tool in tools if tool.name == name]
-            matches = exact or [tool for tool in tools if _exact_key(tool.name) == _exact_key(name)]
+            matches = _matches(name, tools)
             if len(matches) != 1:
                 missing.append(
                     {
@@ -248,6 +315,8 @@ class ToolSearchCatalog:
                     reason = "search_schema_budget"
                 elif active + size > self.active_limit:
                     reason = "active_schema_budget"
+                elif not _prepare(tool):
+                    reason = "initialization_failed"
                 else:
                     self._active.add(tool.name)
                     used += size
@@ -263,6 +332,7 @@ class ToolSearchCatalog:
             if reason:
                 row["reason"] = reason
                 row["message"] = {
+                    "initialization_failed": "The plugin could not be initialized. No grant was added.",
                     "schema_too_large": "The full tool definition exceeds the single-search budget; simplify its definition.",
                     "search_schema_budget": "This call would exceed its schema budget; retry with fewer exact names.",
                     "active_schema_budget": "New search grants would exceed this run's cumulative schema budget.",
@@ -293,9 +363,8 @@ class ToolSearchCatalog:
                 candidates, missing = self._by_names(params.names, eligible)
                 has_more = False
             else:
-                ranked = self._rank(params.query, eligible)
-                candidates, missing = ranked[: params.limit], []
-                has_more = len(ranked) > params.limit
+                candidates, has_more = await self._select(params.query, eligible, params.limit)
+                missing = []
             matches, budget = self._load(candidates)
             payload = {
                 **({"query": params.query} if params.names is None else {"names": params.names}),
